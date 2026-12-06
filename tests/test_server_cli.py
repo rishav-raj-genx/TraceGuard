@@ -3233,7 +3233,7 @@ sys.stdout.write("safe repeated imports and help\\n")
         self, cli_root: Path, api_provider: Harness
     ) -> None:
         rubric = cli_root / "rubric.txt"
-        rubric.write_text("  Check facts\r\nUse /Users/private/context.txt  ")
+        rubric.write_bytes(b"  Check facts\r\nUse /Users/private/context.txt  ")
         normalized = "Check facts\nUse [LOCAL_PATH]"
         with _cli_records(cli_root) as store:
             store.insert_bundle(m.TraceBundle.model_validate(_api_bundle()))

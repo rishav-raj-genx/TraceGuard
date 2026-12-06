@@ -68,6 +68,8 @@ def browser() -> Iterator[Browser]:
 @pytest.fixture(scope="session")
 def client_modules(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Compile the same client separately to exercise routes not yet exposed by the UI."""
+    pnpm = shutil.which("pnpm")
+    assert pnpm is not None, "pnpm must be installed before browser tests"
     output = tmp_path_factory.mktemp("client-modules")
     modules = output / "modules"
     config = output / "tsconfig.json"
@@ -87,7 +89,7 @@ def client_modules(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
     result = subprocess.run(
         [
-            "pnpm",
+            pnpm,
             "--dir",
             str(ROOT / "ui"),
             "exec",
@@ -106,11 +108,11 @@ def client_modules(tmp_path_factory: pytest.TempPathFactory) -> Path:
     harness = output / "waterfall-harness.js"
     harness.write_text(
         "import {createElement, useState} from "
-        f"{json.dumps(str(ROOT / 'ui/node_modules/react/index.js'))};\n"
+        f"{json.dumps((ROOT / 'ui/node_modules/react/index.js').as_posix())};\n"
         "import {createRoot} from "
-        f"{json.dumps(str(ROOT / 'ui/node_modules/react-dom/client.js'))};\n"
+        f"{json.dumps((ROOT / 'ui/node_modules/react-dom/client.js').as_posix())};\n"
         "import SpanWaterfall, {buildWaterfallRows, relativeMs} from "
-        f"{json.dumps(str(ROOT / 'ui/src/components/SpanWaterfall.tsx'))};\n"
+        f"{json.dumps((ROOT / 'ui/src/components/SpanWaterfall.tsx').as_posix())};\n"
         "export {buildWaterfallRows, relativeMs};\n"
         "export function mount(element, props) {\n"
         "  function Harness() {\n"
@@ -123,7 +125,7 @@ def client_modules(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
     vite_config = output / "vite.config.mjs"
     vite_config.write_text(
-        f"import base from {json.dumps(str(ROOT / 'ui/vite.config.ts'))};\n"
+        f"import base from {json.dumps((ROOT / 'ui/vite.config.ts').as_uri())};\n"
         "export default {...base, "
         + json.dumps(
             {
@@ -132,7 +134,7 @@ def client_modules(tmp_path_factory: pytest.TempPathFactory) -> Path:
                 "build": {
                     "outDir": str(modules),
                     "emptyOutDir": False,
-                    "lib": {"entry": str(harness), "formats": ["es"]},
+                    "lib": {"entry": harness.as_posix(), "formats": ["es"]},
                     "rollupOptions": {"output": {"entryFileNames": "waterfall-harness.js"}},
                 },
             }
@@ -140,7 +142,7 @@ def client_modules(tmp_path_factory: pytest.TempPathFactory) -> Path:
         + ";\n"
     )
     bundled = subprocess.run(
-        ["pnpm", "--dir", str(ROOT / "ui"), "exec", "vite", "build", "--config", str(vite_config)],
+        [pnpm, "--dir", str(ROOT / "ui"), "exec", "vite", "build", "--config", str(vite_config)],
         capture_output=True,
         text=True,
         timeout=30,
