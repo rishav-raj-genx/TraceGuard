@@ -31,7 +31,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from starlette.responses import FileResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
-from test_evals import Harness, calibration_run, configured, reply, run_generated
+from test_evals import Harness, block_network, calibration_run, configured, reply, run_generated
 from test_evals import sqlite_lifecycle as sqlite_lifecycle
 from typer.testing import CliRunner, Result
 
@@ -236,7 +236,6 @@ def test_paths_expand_resolve_without_creating_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path))
     settings = Settings.model_validate(
         {
             "db_path": r"data folder\轨迹\traceguard.db",
@@ -244,7 +243,7 @@ def test_paths_expand_resolve_without_creating_files(
         }
     )
     assert settings.db_path == tmp_path / "data folder" / "轨迹" / "traceguard.db"
-    assert settings.ui_dist == tmp_path / "界面" / "dist"
+    assert settings.ui_dist == Path.home() / "界面" / "dist"
     assert list(tmp_path.iterdir()) == []
 
 
@@ -1214,9 +1213,7 @@ def api_offline(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         attempts.append("network")
         raise AssertionError("API/static tests must not contact providers or the network")
 
-    for name in ("connect", "connect_ex", "sendto"):
-        monkeypatch.setattr(socket.socket, name, blocked)
-    monkeypatch.setattr(socket, "getaddrinfo", blocked)
+    block_network(monkeypatch, blocked)
     yield
     assert not attempts
 
@@ -2140,13 +2137,13 @@ class TestLocalStatic:
             outside / "secret" if kind == "file" else outside if kind == "directory" else link
         )
         with TestClient(create_app(api_settings), base_url="http://localhost:8765") as client:
-            _api_error(
-                client.get(
-                    "/link/secret" if kind == "directory" else "/link",
-                    headers={"Accept": "text/html"},
-                ),
-                404,
-            )
+            paths = ["/link/secret"] if kind == "directory" else ["/link"]
+            if kind == "loop":
+                paths.append("/link/child")
+            for path in paths:
+                _api_error(client.get(path, headers={"Accept": "text/html"}), 404)
+            safe_missing = client.get("/review/missing", headers={"Accept": "text/html"})
+            assert safe_missing.status_code == 200 and "TraceGuard test shell" in safe_missing.text
 
     def test_symlink_index_is_not_a_build(self, api_settings: Settings, tmp_path: Path) -> None:
         outside = tmp_path / "private.html"

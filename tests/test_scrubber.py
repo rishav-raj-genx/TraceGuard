@@ -353,10 +353,15 @@ def test_surrogates_are_replaced_before_serialization(text: str) -> None:
             "2026-12-06T07:00:00Z",
         ),
         (PurePosixPath("/safe/file.txt"), "/safe/file.txt"),
-        (Path("relative/file.txt"), "relative/file.txt"),
+        (PurePosixPath("relative/file.txt"), "relative/file.txt"),
+        (Path("relative/file.txt"), os.path.join("relative", "file.txt")),
         (PureWindowsPath(r"C:\safe\file.txt"), r"C:\safe\file.txt"),
         # '/' is a legal email local-part character, so the prefix is conservatively redacted.
-        (Path("/private/person@example.com/report.txt"), "[REDACTED]/report.txt"),
+        (PurePosixPath("/private/person@example.com/report.txt"), "[REDACTED]/report.txt"),
+        (
+            PureWindowsPath(r"C:\private\person@example.com\report.txt"),
+            r"C:\private\[REDACTED]\report.txt",
+        ),
     ],
 )
 def test_dates_and_paths_are_normalized_and_scrubbed(value: object, expected: str) -> None:

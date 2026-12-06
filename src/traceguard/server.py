@@ -224,7 +224,11 @@ def _local_path(root: Path, name: str) -> Path | None:
     if any(part.startswith(".") for part in name.split("/") if part):
         return None
     try:
-        path = (root / name).resolve()
+        candidate = root / name
+        try:
+            path = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            path = candidate.resolve()
         return path if path.is_relative_to(root) else None
     except (OSError, RuntimeError, ValueError):
         return None

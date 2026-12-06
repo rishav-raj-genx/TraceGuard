@@ -1,25 +1,30 @@
 # TraceGuard state
 
 ## Delivery status
-- 2026-12-07 Phase 6 audit: P6-A/B/C/D/E locally supported; P6-F NO-GO because prior C0 cold-load misses remain unresolved.
+- 2026-12-07 recovery in progress: hosted CI exposed Python 3.14 symlink-loop fallback, Windows socketpair guards and POSIX-only test assumptions; delivery remains NO-GO.
 - Latest timing run passes, but the unchanged bundle previously failed; no performance exception was accepted and no reliable fix was retained.
 - User authorized committing and pushing this audit. No deployment, new dependency, schema change or model substitution; hosted CI results are not yet verified.
 
+## Recovery plan
+- [x] Reject symlink loops on Python 3.12/3.14 while preserving safe missing-route SPA fallback.
+- [x] Make offline socket guards Windows-compatible; correct native path assertions and verify exports without permitting external traffic.
+- [ ] Run local gates and all four hosted jobs; diagnose performance separately and leave a clean, evidence-backed handoff.
+
 ## Completed scope
-- Tests: tests/{test_e2e.py,test_server_cli.py,test_evals.py}; complete persisted pipeline, security, resource cleanup, portable install and CI validation.
+- Tests: tests/{test_e2e.py,test_server_cli.py,test_evals.py,test_scrubber.py}; complete persisted pipeline, security, resource cleanup, portable install and CI validation.
 - Docs/config: README.md, .env.example comments, .gitignore private demo output, .github/workflows/traceguard-evals.yml, STATE.md.
-- Runtime/UI files and dependency locks are unchanged. Offscreen layout, eager-vendor compilation, render-blocking and single-bundle experiments were reverted after unsuccessful measurements.
+- Runtime repair: server.py strictly resolves existing paths to reject symlink loops on Python 3.14; missing safe SPA routes still work. UI/dependency locks unchanged; unsuccessful prior startup experiments reverted.
 - Locked SQLite schema 1, C3 snake_case models, C7 routes/error envelopes and C8 commands/keyboard semantics remain unchanged.
 
 ## Verified commands and counts
 - Test processes removed TRACEGUARD_TARGET/GEMINI_API_KEY/GROQ_API_KEY/GOOGLE_API_KEY; UV_CACHE_DIR=/tmp/traceguard-uv-cache.
 - uv sync --frozen --extra dev; pnpm --dir ui install --frozen-lockfile -> exit 0.
 - uv run --no-sync ruff check src tests; pnpm --dir ui typecheck; pnpm --dir ui build -> exit 0.
-- uv run --no-sync pytest -v tests/ --basetemp=/tmp/traceguard-p65-final -> 1496 passed, 0 failed, 0 skipped in 69.70s; exit 0.
-- Counts: generated 3; adapters 102; collector 79; browser/client 71; evals 246; scrubber 279; server/CLI 567; storage 149.
-- One existing multiprocessing fork/thread DeprecationWarning, unsuppressed. Full log: /tmp/traceguard-p65-final.log.
+- uv run --no-sync pytest -v tests/ --basetemp=/tmp/traceguard-recovery-py312 -> 1499 passed, 0 failed, 0 skipped in 61.98s; exit 0.
+- Counts: generated 3; adapters 102; collector 79; browser/client 71; evals 247; scrubber 281; server/CLI 567; storage 149.
+- One existing multiprocessing fork/thread DeprecationWarning, unsuppressed. Full log: /tmp/traceguard-recovery-py312.log.
 - PyYAML safe_load and workflow structural/action/matrix/env/command-order checks passed; git diff --check passed.
-- macOS Python 3.14.8: isolated uv sync --frozen --extra dev succeeded; targeted portable/config/help/concurrency tests -> 15 passed, 552 deselected, 0 failed/skipped.
+- Recovery macOS Python 3.14.8: full suite 1499 passed, 0 failed/skipped, 1 existing fork warning in 68.25s; /tmp/traceguard-recovery-py314.log. Focused regressions: 22 passed.
 
 ## Integration, security and interaction proof
 - One file-backed WAL DB: 20 nested sync/async SDK roots + all three adapters parsed/ingested twice + direct API -> 24 traces, 56 spans, 24 reviews, 20 transport-mocked judgments.

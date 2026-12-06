@@ -3,13 +3,15 @@ from __future__ import annotations
 import ast
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import socket
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -116,15 +118,98 @@ def sqlite_lifecycle(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[sqlite3.C
             connection.close()
 
 
+def block_network(monkeypatch: pytest.MonkeyPatch, blocked: Callable[..., NoReturn]) -> None:
+    from threading import local
+
+    real_pair, real_connect = socket.socketpair, socket.socket.connect
+    state = local()
+
+    def pair(
+        family: int | None = None, type: int = socket.SOCK_STREAM, proto: int = 0
+    ) -> tuple[socket.socket, socket.socket]:
+        previous = getattr(state, "creating", False) is True
+        state.creating = True
+        try:
+            if family is None:
+                return real_pair(type=type, proto=proto)
+            return real_pair(family=family, type=type, proto=proto)
+        finally:
+            state.creating = previous
+
+    def connect(sock: socket.socket, address: object) -> None:
+        # Windows builds asyncio's internal socketpair through a loopback TCP handshake.
+        if (
+            getattr(state, "creating", False) is True
+            and sock.family in (socket.AF_INET, socket.AF_INET6)
+            and isinstance(address, tuple)
+            and len(address) in (2, 4)
+        ):
+            host, port = address[:2]
+            if host in ("127.0.0.1", "::1") and type(port) is int and 1 <= port <= 65535:
+                return real_connect(sock, (host, port))
+        blocked(sock, address)
+
+    monkeypatch.setattr(socket, "socketpair", pair)
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", blocked)
+    monkeypatch.setattr(socket.socket, "sendto", blocked)
+    monkeypatch.setattr(socket, "create_connection", blocked)
+    monkeypatch.setattr(socket, "getaddrinfo", blocked)
+
+
 @pytest.fixture(autouse=True)
 def deny_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     def blocked(*args: object, **kwargs: object) -> NoReturn:
         raise AssertionError("Unexpected network access")
 
-    for name in ("connect", "connect_ex"):
-        monkeypatch.setattr(socket.socket, name, blocked)
-    monkeypatch.setattr(socket, "getaddrinfo", blocked)
+    block_network(monkeypatch, blocked)
     yield
+
+
+def test_offline_guard_allows_only_internal_socketpair_handshakes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.undo()
+    attempts: list[str] = []
+    external_inside_pair = False
+
+    def blocked(*args: object, **kwargs: object) -> NoReturn:
+        attempts.append("network")
+        raise AssertionError("denied network")
+
+    def tcp_pair(
+        family: int | None = None, type: int = socket.SOCK_STREAM, proto: int = 0
+    ) -> tuple[socket.socket, socket.socket]:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, ExitStack() as owned:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            owned.callback(client.close)
+            client.settimeout(1)
+            host = "203.0.113.1" if external_inside_pair else "127.0.0.1"
+            client.connect((host, listener.getsockname()[1]))
+            peer, _ = listener.accept()
+            owned.callback(peer.close)
+            peer.settimeout(1)
+            owned.pop_all()
+            return client, peer
+
+    monkeypatch.setattr(socket, "socketpair", tcp_pair)
+    block_network(monkeypatch, blocked)
+    left, right = socket.socketpair()
+    with left, right:
+        left.sendall(b"ipc")
+        assert right.recv(3) == b"ipc"
+    assert not attempts
+    for address in (("127.0.0.1", 9), ("203.0.113.1", 9)):
+        with socket.socket() as outbound, pytest.raises(AssertionError, match="denied network"):
+            outbound.connect(address)
+    with pytest.raises(AssertionError, match="denied network"):
+        socket.getaddrinfo("example.invalid", 443)
+    external_inside_pair = True
+    with pytest.raises(AssertionError, match="denied network"):
+        socket.socketpair()
+    assert attempts == ["network"] * 4
 
 
 @pytest.fixture
@@ -1251,13 +1336,14 @@ def seeded_exports(tmp_path: Path) -> Iterator[list[TraceDetail]]:
         close_all_storage()
 
 
-_SUBPROCESS_GUARD = """
+_SUBPROCESS_GUARD = (
+    """
 import importlib.abc
 import json
 import socket
 import sys
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import ModuleType
@@ -1285,11 +1371,11 @@ class ForbiddenImports(importlib.abc.MetaPathFinder):
 
 
 sys.meta_path.insert(0, ForbiddenImports())
-socket.socket.connect = blocked
-socket.socket.connect_ex = blocked
-socket.socket.sendto = blocked
-socket.create_connection = blocked
-socket.getaddrinfo = blocked
+"""
+    + inspect.getsource(block_network)
+    + """
+_network_patch = pytest.MonkeyPatch()
+block_network(_network_patch, blocked)
 urllib.request.urlopen = blocked
 
 
@@ -1300,6 +1386,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if attempts:
         session.exitstatus = 1
 """
+)
 
 _SAFE_TARGETS = """
 import asyncio
