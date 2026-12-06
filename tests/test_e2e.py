@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import os
 import platform
@@ -10,6 +12,8 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import version
@@ -25,10 +29,17 @@ import uvicorn
 from fastapi.testclient import TestClient
 from playwright.sync_api import Browser, CDPSession, Page, Request, Route, expect, sync_playwright
 from pydantic import BaseModel, ConfigDict
-from test_evals import Harness, reply
+from test_evals import Harness, reply, run_generated
+from test_evals import sqlite_lifecycle as sqlite_lifecycle
+from test_server_cli import _api_bundle, _cli_jsonl
 
+from traceguard import models as m
+from traceguard.adapters import Format, get_adapter
+from traceguard.collector import configure_tracing, record_usage, trace_span
 from traceguard.config import Settings
 from traceguard.evals import judge as judge_module
+from traceguard.evals.exporter import validate_rules
+from traceguard.evals.judge import build_judge_payload
 from traceguard.models import TraceBundle, TraceDetail, TracePage
 from traceguard.seed import seed_demo
 from traceguard.server import create_app
@@ -2078,3 +2089,685 @@ def test_phase5_navigation_benchmark(
     )
     assert not external and not console_errors and not page_errors and not http_errors
     assert not sdk_provider.requests
+
+
+_P6_PATTERNS = (
+    "sk-proj-" + "phase6_private_canary_" * 3,
+    "AIza" + "Q" * 35,
+    "gsk_" + "Z" * 40,
+    "ghp_" + "A" * 36,
+    "phase6-canary@example.com",
+    "+91 98765 43210",
+)
+_P6_KEY_ONLY = "phase6-opaque-sensitive-value"
+_P6_XSS = (
+    '</script><img src="/assets/phase6-payload.png" onerror="globalThis.__phase6Xss=1">'
+    "<script>globalThis.__phase6Xss=2</script>"
+)
+
+
+def phase6_private(*contents: bytes) -> None:
+    assert all(
+        canary.encode() not in content
+        for canary in (*_P6_PATTERNS, _P6_KEY_ONLY)
+        for content in contents
+    ), "A synthetic privacy canary escaped its boundary"
+
+
+@contextmanager
+def phase6_server(
+    db_path: Path,
+    *,
+    ui_dist: Path = ROOT / "ui/dist",
+    ollama_model: str = "",
+    expected_health: int = 200,
+) -> Iterator[LiveServer]:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(128)
+    port = listener.getsockname()[1]
+    settings = Settings(db_path=db_path, ui_dist=ui_dist, port=port, ollama_model=ollama_model)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            create_app(settings),
+            host="127.0.0.1",
+            port=port,
+            access_log=False,
+            proxy_headers=False,
+            log_level="warning",
+        )
+    )
+    thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    url = f"http://127.0.0.1:{port}"
+    try:
+        thread.start()
+        with httpx.Client(base_url=url, timeout=10, trust_env=False) as client:
+            deadline = monotonic() + 10
+            while True:
+                assert thread.is_alive() and monotonic() < deadline, "Server health failed"
+                try:
+                    if client.get("/api/health").status_code == expected_health:
+                        break
+                except httpx.TransportError:
+                    continue
+            yield LiveServer(url, db_path, client)
+        assert client.is_closed
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        if thread.is_alive():
+            server.force_exit = True
+            thread.join(timeout=5)
+        listener.close()
+        assert not thread.is_alive() and listener.fileno() == -1
+
+
+@contextmanager
+def phase6_page(browser: Browser, server: LiveServer) -> Iterator[tuple[Page, BrowserObservations]]:
+    context = browser.new_context(service_workers="block", viewport={"width": 1440, "height": 1000})
+    observations = BrowserObservations()
+    tab = context.new_page()
+
+    def local_only(route: Route) -> None:
+        parsed = urlsplit(route.request.url)
+        if (parsed.scheme, parsed.netloc) == ("http", urlsplit(server.url).netloc):
+            observations.allowed_requests += 1
+            route.continue_()
+        else:
+            observations.external.append(route.request.url)
+            route.abort()
+
+    context.route("**/*", local_only)
+    tab.on("pageerror", lambda error: observations.page_errors.append(str(error)))
+    tab.on(
+        "console",
+        lambda message: (
+            observations.console_errors.append(message.text) if message.type == "error" else None
+        ),
+    )
+    tab.on(
+        "requestfailed",
+        lambda request: observations.network_errors.append(
+            f"{request.failure} {urlsplit(request.url).path}"
+        ),
+    )
+    tab.on(
+        "response",
+        lambda response: (
+            observations.http_errors.append(str(response.status))
+            if response.status >= 400
+            else None
+        ),
+    )
+    try:
+        yield tab, observations
+        assert not any(
+            (
+                observations.external,
+                observations.console_errors,
+                observations.page_errors,
+                observations.http_errors,
+            )
+        ), observations
+        assert all(
+            error == "net::ERR_ABORTED /api/calibration" for error in observations.network_errors
+        ), observations.network_errors
+    finally:
+        context.close()
+
+
+def phase6_collect(db_path: Path) -> list[TraceDetail]:
+    store = Storage(db_path)
+    store.initialize()
+    raw = " ".join(_P6_PATTERNS)
+    attributes = {"API_KEY": _P6_KEY_ONLY, "evidence": raw, _P6_PATTERNS[4]: raw}
+
+    @trace_span("sync tool " + raw, kind="tool", attributes=attributes)
+    def tool(value: str) -> str:
+        record_usage(3, 4)
+        return value
+
+    @trace_span("async retrieval", kind="retrieval", attributes=attributes)
+    async def retrieval(value: str) -> str:
+        record_usage(5, 6)
+        await asyncio.sleep(0)
+        return tool(value)
+
+    @trace_span("sync root " + _P6_XSS + raw, kind="agent", attributes=attributes)
+    def sync_root(question: str, numbers: list[int], nullable: None) -> str:
+        record_usage(1, 2)
+        return "wrong " + tool(raw) + _P6_XSS
+
+    @trace_span("async root " + _P6_XSS + raw, kind="agent", attributes=attributes)
+    async def async_root(question: str, numbers: list[int], nullable: None) -> str:
+        record_usage(1, 2)
+        return "wrong " + await retrieval(raw) + _P6_XSS
+
+    async def collect_async() -> list[str]:
+        return await asyncio.gather(*(async_root("fictional", [1, 2], None) for _ in range(10)))
+
+    configure_tracing(store)
+    try:
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            outputs = list(executor.map(lambda _: sync_root("fictional", [1, 2], None), range(10)))
+        outputs += asyncio.run(collect_async())
+        assert len(outputs) == 20 and all(raw in output for output in outputs)
+        page = store.list_traces()
+        assert page.total == 20
+        details: list[TraceDetail] = []
+        for item in page.items:
+            detail = store.get_trace(item.trace_id)
+            assert detail is not None
+            root = next(span for span in detail.spans if span.parent_span_id is None)
+            assert (root.input_tokens, root.output_tokens) == (1, 2)
+            expected = (3, 9, 12) if detail.trace.name.startswith("async") else (2, 4, 6)
+            assert (
+                len(detail.spans),
+                detail.trace.input_tokens,
+                detail.trace.output_tokens,
+            ) == expected
+            assert detail.trace.total_tokens == expected[1] + expected[2]
+            assert all(
+                span.parent_span_id in {item.span_id for item in detail.spans}
+                for span in detail.spans
+                if span is not root
+            )
+            assert detail.trace.attributes["API_KEY"] == "[REDACTED]"
+            phase6_private(detail.model_dump_json().encode())
+            details.append(detail)
+        return details
+    finally:
+        configure_tracing(None)
+        store.close()
+
+
+@pytest.mark.usefixtures("sqlite_lifecycle")
+def test_phase6_complete_pipeline_restart_privacy_and_live_hooks(
+    browser: Browser,
+    sdk_provider: Harness,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_path = tmp_path / "pipeline.db"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        details = executor.submit(phase6_collect, db_path).result(timeout=20)
+    raw = " ".join(_P6_PATTERNS)
+    rubric = "Check original facts " + raw
+    bad_ids = [detail.trace.trace_id for detail in details[:10]]
+    observations: list[dict[str, object]] = []
+    formats: tuple[Format, ...] = ("otlp", "gemini", "codex")
+    exports: dict[str, bytes] = {}
+    with phase6_server(db_path, ollama_model="fictional-local:installed") as server:
+        for format in formats:
+            source = _cli_jsonl(format, identity=901, name=raw)
+            source = source.replace("fictional question", raw).replace("fictional answer", raw)
+            if format == "otlp":
+                source = source.replace(
+                    '"attributes": []',
+                    json.dumps(
+                        {
+                            "attributes": [
+                                {"key": "API_KEY", "value": {"stringValue": _P6_KEY_ONLY}},
+                                {"key": "gen_ai.prompt", "value": {"stringValue": raw}},
+                                {
+                                    "key": "gen_ai.completion",
+                                    "value": {"stringValue": "wrong " + raw},
+                                },
+                                {"key": _P6_PATTERNS[4], "value": {"stringValue": raw}},
+                            ]
+                        }
+                    )[1:-1],
+                )
+            records = source.splitlines()
+            tool_input = {"API_KEY": _P6_KEY_ONLY, "payload": raw, _P6_PATTERNS[4]: raw}
+            if format == "gemini":
+                records[-1:-1] = [
+                    json.dumps(event)
+                    for event in [
+                        {
+                            "type": "tool_use",
+                            "tool_id": "privacy-tool",
+                            "tool_name": raw,
+                            "parameters": tool_input,
+                            "timestamp": "2026-12-06T00:00:00Z",
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_id": "privacy-tool",
+                            "output": raw,
+                            "status": "success",
+                            "timestamp": "2026-12-06T00:00:01Z",
+                        },
+                    ]
+                ]
+            elif format == "codex":
+                records.insert(
+                    -1,
+                    json.dumps(
+                        {
+                            "type": "item.completed",
+                            "timestamp": "2026-12-06T00:00:01Z",
+                            "item": {
+                                "id": "privacy-tool",
+                                "type": "mcp_tool_call",
+                                "tool": raw,
+                                "arguments": tool_input,
+                                "result": raw,
+                                "status": "completed",
+                            },
+                        }
+                    ),
+                )
+            lines = ["malformed " + raw, "[]", *records]
+            warnings: list[str] = []
+            bundles = list(get_adapter(format).parse_lines(lines, warn=warnings.append))
+            assert len(bundles) == 1 and len(warnings) >= 2
+            assert len(bundles[0].spans) == (1 if format == "otlp" else 2)
+            phase6_private("\n".join(warnings).encode(), bundles[0].model_dump_json().encode())
+            request = {"traces": [bundle.model_dump(mode="json") for bundle in bundles]}
+            first = server.client.post("/api/ingest", json=request)
+            assert first.status_code == 200 and first.json()["inserted"] == 1
+            identity = bundles[0].trace.trace_id
+            review = server.client.put(
+                f"/api/traces/{identity}/review", json={"label": "GOOD", "notes": raw}
+            )
+            assert review.status_code == 200
+            repeated_warnings: list[str] = []
+            repeated = list(get_adapter(format).parse_lines(lines, warn=repeated_warnings.append))
+            assert repeated == bundles and repeated_warnings == warnings
+            second = server.client.post(
+                "/api/ingest",
+                json={
+                    "traces": [bundle.model_dump(mode="json") for bundle in repeated],
+                },
+            )
+            assert second.status_code == 200 and second.json()["duplicates"] == 1
+            assert second.json()["inserted"] == 0
+            assert server.client.get(f"/api/traces/{identity}").json()["review"] == review.json()
+            phase6_private(first.content, second.content, review.content)
+        api_bundle = m.TraceBundle.model_validate(
+            _api_bundle(
+                902,
+                user_input={"API_KEY": _P6_KEY_ONLY, "payload": raw},
+                output="wrong " + _P6_XSS + raw,
+            )
+        )
+        api_bundle = api_bundle.model_copy(
+            update={
+                "trace": api_bundle.trace.model_copy(update={"name": _P6_XSS + raw}),
+            }
+        )
+        response = server.client.post(
+            "/api/ingest",
+            json={
+                "traces": [api_bundle.model_dump(mode="json")],
+            },
+        )
+        assert response.status_code == 200
+        api_id = f"{902:032x}"
+        response = server.client.put(
+            f"/api/traces/{api_id}/review",
+            json={
+                "label": "GOOD",
+                "notes": raw,
+                "corrected_output": _P6_XSS,
+                "must_contain": [_P6_XSS],
+            },
+        )
+        assert response.status_code == 200
+        phase6_private(response.content)
+        with phase6_page(browser, server) as (tab, observed):
+            tab.goto(server.url)
+            selected(tab, summaries(server).items[0].trace_id)
+            tab.locator(f'button[data-trace-id="{bad_ids[0]}"]').click()
+            selected(tab, bad_ids[0])
+            eligible_draft(tab, "correct 🌱")
+            tab.get_by_role("button", name="Add required literal", exact=True).click()
+            tab.get_by_label("Required literal 2", exact=True).fill("🌱")
+            tab.get_by_label("Notes", exact=True).fill(raw)
+            tab.get_by_label("Notes", exact=True).press("Control+Enter")
+            expect(
+                tab.get_by_text("Saved review. Server-normalized values loaded.", exact=True)
+            ).to_be_visible()
+            for index, detail in enumerate(details):
+                identity = detail.trace.trace_id
+                if index:
+                    review_input = m.ReviewInput(
+                        label="BAD" if index < 10 else "GOOD",
+                        notes=raw,
+                        corrected_output="correct 🌱" if index < 10 else None,
+                        must_contain=["correct", "🌱"] if index < 10 else [],
+                        must_not_contain=["wrong"] if index < 10 else [],
+                    )
+                    response = server.client.put(
+                        f"/api/traces/{identity}/review", json=review_input.model_dump(mode="json")
+                    )
+                    assert response.status_code == 200
+                    phase6_private(response.content)
+                verdict = "FAIL" if index < 8 or index == 19 else "PASS"
+                sdk_provider.responses["ollama"] = reply(
+                    "ollama",
+                    json.dumps(
+                        {
+                            "verdict": verdict,
+                            "reason": "Original evidence " + raw,
+                        }
+                    ),
+                )
+                if index == 0:
+                    tab.get_by_label("Judge rubric", exact=True).fill(rubric)
+                    tab.get_by_role("button", name="Run judge", exact=True).click()
+                    expect(tab.locator(".judge-result")).to_contain_text("FAIL")
+                else:
+                    response = server.client.post(
+                        f"/api/traces/{identity}/judge", json={"rubric": rubric}
+                    )
+                    assert response.status_code == 200
+                    phase6_private(response.content)
+                stored = saved_review(server, identity)
+                assert len(stored.judge_runs) == 1
+                run = stored.judge_runs[0]
+                assert (
+                    run.verdict == verdict
+                    and run.trace_hash
+                    == hashlib.sha256(build_judge_payload(detail).encode()).hexdigest()
+                )
+                phase6_private(stored.model_dump_json().encode(), sdk_provider.requests[-1].content)
+                assert b"wrong" in sdk_provider.requests[-1].content
+                assert "correct 🌱" not in sdk_provider.requests[-1].content.decode()
+                if index < 10:
+                    assert stored.review is not None and isinstance(stored.trace.output, str)
+                    assert validate_rules(stored.trace.output, stored.review)
+                    assert validate_rules(stored.review.corrected_output or "", stored.review) == []
+            assert sdk_provider.order == ["ollama"] * 20
+            cohort = {
+                "rubric_hash": run.rubric_hash,
+                "provider": run.provider.value,
+                "model": run.model,
+                "resolved_model": run.resolved_model,
+            }
+            response = server.client.get("/api/calibration", params=cohort)
+            report = m.CalibrationReport.model_validate_json(response.content)
+            assert response.status_code == 200
+            assert (report.n, report.tp, report.fn, report.tn, report.fp) == (20, 8, 2, 9, 1)
+            expected_metrics = {
+                "recall": 0.8,
+                "specificity": 0.9,
+                "precision": 8 / 9,
+                "accuracy": 0.85,
+                "f1": 16 / 19,
+                "kappa": 0.7,
+            }
+            assert {name: getattr(report, name) for name in expected_metrics} == pytest.approx(
+                expected_metrics
+            )
+            assert report.excluded_count == 4 and report.warnings == ["sample_size_below_30"]
+            assert report.cohort == m.CalibrationCohort.model_validate(cohort)
+            assert len(sdk_provider.requests) == 20
+            tab.get_by_role("button", name="Refresh traces", exact=True).click()
+            expect(tab.locator(".calibration-report")).to_contain_text("N=20")
+            expect(tab.locator(".calibration-report")).to_contain_text("TP=8 · FN=2 · TN=9 · FP=1")
+            for kind in ("tests", "dataset"):
+                response = server.client.post(f"/api/export/{kind}", json={"trace_ids": None})
+                assert response.status_code == 200
+                assert response.headers["X-TraceGuard-Written"] == "10"
+                assert response.headers["X-TraceGuard-Skipped"] == "14"
+                exports[kind] = response.content
+                phase6_private(response.content)
+                with tab.expect_download() as pending:
+                    tab.get_by_role(
+                        "button",
+                        name="Download regression tests"
+                        if kind == "tests"
+                        else "Download golden dataset",
+                        exact=True,
+                    ).click()
+                download = tmp_path / (
+                    "test_browser_download.py" if kind == "tests" else "one.jsonl"
+                )
+                pending.value.save_as(download)
+                phase6_private(download.read_bytes())
+            downloaded_row = json.loads((tmp_path / "one.jsonl").read_text())
+            assert downloaded_row["trace_id"] == bad_ids[0]
+            assert downloaded_row["corrected_output"] == "correct 🌱"
+            tab.locator(f'button[data-trace-id="{api_id}"]').click()
+            selected(tab, api_id)
+            expect(tab.get_by_label("Required literal 1", exact=True)).to_have_value(_P6_XSS)
+            expect(tab.get_by_label("Corrected output", exact=True)).to_have_value(_P6_XSS)
+            tab.get_by_text("Trace input and output", exact=True).click()
+            expect(tab.get_by_role("article", name="Selected trace")).to_contain_text(_P6_XSS)
+            assert tab.evaluate("typeof globalThis.__phase6Xss") == "undefined"
+            expect(tab.locator('img[src="/assets/phase6-payload.png"]')).to_have_count(0)
+            expect(tab.locator('[aria-label="Review content"] script')).to_have_count(0)
+            html = server.client.get("/", headers={"Accept": "text/html"})
+            csp = html.headers["Content-Security-Policy"]
+            assert "script-src 'self'" in csp and "'unsafe-inline'" not in csp
+            phase6_private(html.content)
+            tab.screenshot(path=tmp_path / "phase6-inert-xss.png", full_page=True)
+            observations.append(dict(observed.__dict__))
+        with closing(sqlite3.connect(db_path)) as connection:
+            assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+            counts = {
+                table: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("traces", "spans", "reviews", "judge_runs")
+            }
+            assert counts == {"traces": 24, "spans": 56, "reviews": 24, "judge_runs": 20}
+        wal = db_path.with_name(db_path.name + "-wal")
+        assert wal.is_file() and wal.stat().st_size > 0
+        phase6_private(db_path.read_bytes(), wal.read_bytes())
+        snapshots = {identity: saved_review(server, identity) for identity in [*bad_ids, api_id]}
+    generated = tmp_path / "exported" / "test_pipeline.py"
+    generated.parent.mkdir()
+    generated.write_bytes(exports["tests"])
+    results: dict[str, str] = {}
+    for target in (
+        None,
+        "safe_targets:passing",
+        "safe_targets:async_passing",
+        "safe_targets:failing",
+        "safe_targets:async_failing",
+    ):
+        result = run_generated(generated, target)
+        passing = target is None or "failing" not in target
+        assert result.returncode == (0 if passing else 1), result.stdout + result.stderr
+        assert ("10 passed" if passing else "10 failed") in result.stdout
+        if not passing:
+            assert "Live target output violates content rules" in result.stdout
+        if target is not None:
+            assert (generated.parent / "target-calls.txt").read_text().splitlines() == ["call"] * 10
+        phase6_private((result.stdout + result.stderr).encode())
+        results[target or "fixture"] = "10 passed" if passing else "10 failed as required"
+    dataset = [json.loads(line) for line in exports["dataset"].splitlines()]
+    assert [row["trace_id"] for row in dataset] == sorted(bad_ids)
+    with phase6_server(db_path, ollama_model="fictional-local:installed") as restarted:
+        assert summaries(restarted).total == 24
+        for identity, snapshot in snapshots.items():
+            assert saved_review(restarted, identity) == snapshot
+        repeated = restarted.client.get("/api/calibration", params=cohort)
+        assert m.CalibrationReport.model_validate_json(repeated.content) == report
+        for kind, content in exports.items():
+            assert (
+                restarted.client.post(f"/api/export/{kind}", json={"trace_ids": None}).content
+                == content
+            )
+        with phase6_page(browser, restarted) as (tab, observed):
+            tab.goto(restarted.url)
+            tab.locator(f'button[data-trace-id="{bad_ids[0]}"]').click()
+            selected(tab, bad_ids[0])
+            expect(tab.get_by_label("Corrected output", exact=True)).to_have_value("correct 🌱")
+            expect(tab.locator(".calibration-report")).to_contain_text("N=20")
+            observations.append(dict(observed.__dict__))
+    assert len(sdk_provider.requests) == 20
+    assert all(client.is_closed for client in sdk_provider.clients)
+    captured = capfd.readouterr()
+    phase6_private(db_path.read_bytes(), (captured.out + captured.err + caplog.text).encode())
+    (tmp_path / "phase6-proof.json").write_text(
+        json.dumps(
+            {
+                "rows": counts,
+                "calibration": report.model_dump(mode="json"),
+                "expected_metrics": expected_metrics,
+                "exports": results,
+                "browser": observations,
+                "provider_transport_requests": len(sdk_provider.requests),
+                "restart_durable": True,
+                "raw_db_wal_response_export_log_canaries": "absent",
+            },
+            indent=2,
+        )
+    )
+
+
+@pytest.mark.usefixtures("sqlite_lifecycle")
+def test_phase6_real_http_security_and_chunked_body(
+    tmp_path: Path,
+    sdk_provider: Harness,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    build = tmp_path / "production UI"
+    shutil.copytree(ROOT / "ui/dist", build)
+    outside = tmp_path / "private.txt"
+    outside.write_text(_P6_PATTERNS[0])
+    (build / "outside.txt").symlink_to(outside)
+    (build / "api").mkdir()
+    (build / "api/health").write_text(_P6_PATTERNS[0])
+    payload = {"traces": [_api_bundle(903)]}
+    evidence: dict[str, int] = {}
+    with phase6_server(tmp_path / "security.db", ui_dist=build) as server:
+        hostile_headers = (
+            {"Host": "attacker.example"},
+            {"Host": "localhost.attacker.example"},
+            {"Origin": "https://attacker.example"},
+            {"Origin": "null"},
+            {"Origin": "http://localhost:1"},
+        )
+        for headers in hostile_headers:
+            expected = 400 if "Host" in headers else 403
+            for method, path in (("POST", "/api/ingest"), ("GET", "/api/health")):
+                response = server.client.request(
+                    method, path, headers=headers, json=payload if method == "POST" else None
+                )
+                assert response.status_code == expected
+                assert "access-control-allow-origin" not in response.headers
+                phase6_private(response.content)
+        simple = server.client.post(
+            "/api/ingest",
+            content=json.dumps(payload),
+            headers={
+                "Content-Type": "text/plain",
+                "Origin": "https://attacker.example",
+            },
+        )
+        assert simple.status_code == 403
+        for origin, expected in (("https://attacker.example", 403), (server.url, 200)):
+            response = server.client.options(
+                "/api/ingest",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Content-Type",
+                },
+            )
+            assert response.status_code == expected
+            if expected == 200:
+                assert response.headers["Access-Control-Allow-Origin"] == server.url
+                assert "access-control-allow-credentials" not in response.headers
+        response = server.client.post(
+            "/api/ingest",
+            content=b"x" * (2 * 1024 * 1024 + 1),
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 413 and response.json()["error"]["code"] == "body_too_large"
+        chunks = iter([b" " * (1024 * 1024), b" " * (1024 * 1024), b"x"])
+        response = server.client.post(
+            "/api/ingest", content=chunks, headers={"Content-Type": "application/json"}
+        )
+        assert response.request.headers["transfer-encoding"] == "chunked"
+        assert response.status_code == 413 and response.json()["error"]["code"] == "body_too_large"
+        assert summaries(server).total == 0
+        for path in (
+            "/%2e%2e/private.txt",
+            "/assets/%2e%2e/%2e%2e/private.txt",
+            "/outside.txt",
+            "/assets/missing.js",
+            "/api/unknown",
+            "/api/health/child",
+        ):
+            response = server.client.get(path, headers={"Accept": "text/html"})
+            assert response.status_code == 404, path
+            assert response.headers["Content-Type"] == "application/json"
+            phase6_private(response.content)
+            evidence[path] = response.status_code
+        health = server.client.get("/api/health")
+        assert m.HealthResponse.model_validate_json(health.content).ui_available
+        allowed = server.client.post("/api/ingest", json=payload, headers={"Origin": server.url})
+        assert allowed.status_code == 200
+        assert allowed.headers["Access-Control-Allow-Origin"] == server.url
+        identity = f"{903:032x}"
+        unavailable = server.client.post(
+            f"/api/traces/{identity}/judge", json={"rubric": "Check original facts"}
+        )
+        assert unavailable.status_code == 503
+        error = m.JudgeErrorResponse.model_validate_json(unavailable.content)
+        assert error.run.status == "unavailable" and error.run.verdict is None
+        assert saved_review(server, identity).judge_runs == [error.run]
+        assert summaries(server).total == 1
+        assert not sdk_provider.requests
+    phase6_private(caplog.text.encode())
+    (tmp_path / "security-proof.json").write_text(
+        json.dumps(
+            {
+                "host_origin_mutation_rejections": 11,
+                "preflight": [403, 200],
+                "fixed_and_chunked_oversize": [413, 413],
+                "static_rejections": evidence,
+                "accepted_rows": 1,
+                "unavailable_judge_runs": 1,
+                "provider_calls": 0,
+            },
+            indent=2,
+        )
+    )
+
+
+@pytest.mark.usefixtures("sqlite_lifecycle")
+@pytest.mark.parametrize("failure", ["missing_ui", "unavailable_db"])
+def test_phase6_real_server_dependency_failure_is_private(
+    tmp_path: Path,
+    failure: str,
+    sdk_provider: Harness,
+    capfd: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    if failure == "missing_ui":
+        db_path = tmp_path / "missing-ui.db"
+        build = tmp_path / "missing build"
+    else:
+        blocker = tmp_path / _P6_PATTERNS[4]
+        blocker.write_text(_P6_PATTERNS[0])
+        db_path = blocker / "unavailable.db"
+        build = ROOT / "ui/dist"
+    expected = 200 if failure == "missing_ui" else 503
+    with phase6_server(db_path, ui_dist=build, expected_health=expected) as server:
+        response = server.client.get("/", headers={"Accept": "text/html"})
+        assert response.status_code == (503 if failure == "missing_ui" else 200)
+        phase6_private(response.content)
+        for path in ("/api/health", "/api/traces"):
+            response = server.client.get(path)
+            assert response.status_code == expected
+            phase6_private(response.content)
+            if failure == "unavailable_db":
+                assert response.json()["error"]["code"] == "storage_unavailable"
+        if failure == "missing_ui":
+            assert server.client.get("/api/health").json()["ui_available"] is False
+            response = server.client.post("/api/ingest", json={"traces": [_api_bundle()]})
+            assert response.status_code == 200
+            assert summaries(server).total == 1
+        else:
+            response = server.client.post("/api/ingest", json={"traces": [_api_bundle()]})
+            assert response.status_code == 503
+            phase6_private(response.content)
+        assert not sdk_provider.requests
+    captured = capfd.readouterr()
+    phase6_private((captured.out + captured.err + caplog.text).encode())

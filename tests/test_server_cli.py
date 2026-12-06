@@ -6,32 +6,38 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import traceback
 from collections.abc import AsyncIterator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import get_ident
+from threading import Barrier, get_ident
 from typing import NoReturn
 
 import httpx
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from starlette.responses import FileResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from test_evals import Harness, calibration_run, configured, reply, run_generated
+from test_evals import sqlite_lifecycle as sqlite_lifecycle
 from typer.testing import CliRunner, Result
 
 from traceguard import __version__, cli, config
 from traceguard import models as m
+from traceguard.collector import configure_tracing, record_usage, trace_span
 from traceguard.config import Settings, SettingsError, load_settings
 from traceguard.evals import judge as judge_module
 from traceguard.evals.judge import build_judge_payload
@@ -3720,3 +3726,349 @@ class TestPhase4Audit:
         )
         _api_error(response, 422, "validation_error")
         assert "sensitive-canary" not in caplog.text
+
+
+@pytest.mark.usefixtures("api_offline", "sqlite_lifecycle")
+def test_phase6_concurrent_sdk_roots_and_http_reviews_share_one_pool(
+    api_settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+    sqlite_lifecycle: list[sqlite3.Connection],
+) -> None:
+    store = Storage(api_settings.db_path)
+    store.initialize()
+    barrier = Barrier(8)
+
+    @trace_span("shared pool child", kind="tool")
+    def child(value: int) -> int:
+        record_usage(3, 4)
+        return value + 1
+
+    @trace_span("shared pool root", kind="agent")
+    def root(value: int) -> int:
+        barrier.wait(timeout=10)
+        record_usage(1, 2)
+        return child(value)
+
+    configure_tracing(store)
+    try:
+        with TestClient(
+            create_app(api_settings, store), base_url="http://localhost:8765"
+        ) as client:
+
+            def capture_and_review(value: int) -> str:
+                assert root(value) == value + 1
+                candidates = [
+                    store.get_trace(item.trace_id)
+                    for item in store.list_traces(q="shared pool root").items
+                ]
+                captured = next(
+                    detail
+                    for detail in candidates
+                    if detail is not None and detail.trace.user_input == {"value": value}
+                )
+                assert captured is not None
+                response = client.put(
+                    f"/api/traces/{captured.trace.trace_id}/review",
+                    json={"label": "GOOD", "notes": f"worker {value}"},
+                )
+                assert response.status_code == 200
+                return captured.trace.trace_id
+
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                identities = list(executor.map(capture_and_review, range(8)))
+            assert len(set(identities)) == 8
+            assert 1 <= len(sqlite_lifecycle) <= 4
+            page = m.TracePage.model_validate_json(client.get("/api/traces").content)
+            assert page.total == 8 and all(item.review_label == "GOOD" for item in page.items)
+            for value, identity in enumerate(identities):
+                detail = m.TraceDetail.model_validate_json(
+                    client.get(f"/api/traces/{identity}").content
+                )
+                assert detail.trace.user_input == {"value": value}
+                assert detail.trace.output == value + 1 and len(detail.spans) == 2
+                assert (
+                    detail.trace.input_tokens,
+                    detail.trace.output_tokens,
+                    detail.trace.total_tokens,
+                ) == (4, 6, 10)
+                parent = next(span for span in detail.spans if span.parent_span_id is None)
+                nested = next(span for span in detail.spans if span.parent_span_id is not None)
+                assert nested.parent_span_id == parent.span_id
+                assert (parent.input_tokens, parent.output_tokens) == (1, 2)
+                assert (nested.input_tokens, nested.output_tokens) == (3, 4)
+                assert detail.review is not None and detail.review.notes == f"worker {value}"
+            assert "TraceGuard telemetry" not in caplog.text
+    finally:
+        configure_tracing(None)
+        store.close()
+    with pytest.raises(StorageError):
+        store.get_trace(identities[0])
+    with closing(sqlite3.connect(api_settings.db_path)) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert connection.execute("SELECT COUNT(*) FROM spans").fetchone() == (16,)
+        assert connection.execute("SELECT COUNT(*) FROM reviews").fetchone() == (8,)
+
+
+@pytest.mark.usefixtures("api_offline", "sqlite_lifecycle")
+@pytest.mark.parametrize("partial", [False, True])
+def test_phase6_disconnected_ingestion_does_not_write_or_log_input(
+    api_settings: Settings,
+    partial: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = create_app(api_settings)
+    emitted: list[Message] = []
+    events: list[Message] = (
+        [
+            {
+                "type": "http.request",
+                "more_body": True,
+                "body": b'{"sensitive-canary@example.com":"unfinished',
+            }
+        ]
+        if partial
+        else []
+    ) + [{"type": "http.disconnect"}]
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/ingest",
+        "raw_path": b"/api/ingest",
+        "root_path": "",
+        "query_string": b"",
+        "server": ("127.0.0.1", 8765),
+        "client": ("127.0.0.1", 12345),
+        "headers": [(b"host", b"localhost:8765"), (b"content-type", b"application/json")],
+    }
+
+    async def receive() -> Message:
+        return events.pop(0)
+
+    async def send(message: Message) -> None:
+        emitted.append(message)
+
+    with TestClient(app, base_url="http://localhost:8765") as client:
+        asyncio.run(app(scope, receive, send))
+        assert not events and not emitted
+        assert client.get("/api/traces").json()["total"] == 0
+        assert client.post("/api/ingest", json={"traces": [_api_bundle()]}).status_code == 200
+        assert client.get("/api/traces").json()["total"] == 1
+    assert "sensitive-canary" not in caplog.text
+
+
+def test_phase6_workflow_has_portable_offline_contract() -> None:
+    root = Path(__file__).resolve().parents[1]
+    text = (root / ".github/workflows/traceguard-evals.yml").read_text(encoding="utf-8")
+
+    def mapping(value: object) -> dict[str, object]:
+        assert isinstance(value, dict) and all(isinstance(key, str) for key in value)
+        return {key: item for key, item in value.items() if isinstance(key, str)}
+
+    workflow = mapping(yaml.safe_load(text))
+    assert workflow["on"] == {"push": None, "pull_request": None}
+    assert workflow["permissions"] == {"contents": "read"}
+    concurrency = mapping(workflow["concurrency"])
+    assert concurrency["cancel-in-progress"] is True
+    assert isinstance(concurrency["group"], str) and "${{ github.ref }}" in concurrency["group"]
+    jobs = mapping(workflow["jobs"])
+    assert set(jobs) == {"evals"}
+    job = mapping(jobs["evals"])
+    assert type(job["timeout-minutes"]) is int and 1 <= job["timeout-minutes"] <= 20
+    assert job["runs-on"] == "${{ matrix.os }}"
+    strategy = mapping(job["strategy"])
+    assert strategy["fail-fast"] is False
+    matrix = mapping(strategy["matrix"])
+    includes = matrix["include"]
+    assert isinstance(includes, list) and len(includes) == 4
+    rows = [mapping(row) for row in includes]
+    assert {(row["os"], row["python"]) for row in rows} == {
+        ("ubuntu-latest", "3.11"),
+        ("ubuntu-latest", "3.14"),
+        ("macos-latest", "3.14"),
+        ("windows-latest", "3.14"),
+    }
+    environment = mapping(job["env"])
+    assert all(isinstance(value, str) for value in environment.values())
+    assert environment["PYTHONUTF8"] == "1"
+    assert environment["TRACEGUARD_ALLOW_REMOTE_JUDGE"] == "false"
+    for key in (
+        "TRACEGUARD_OLLAMA_MODEL",
+        "TRACEGUARD_TARGET",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        assert environment[key] == ""
+    steps = job["steps"]
+    assert isinstance(steps, list)
+    parsed = [mapping(step) for step in steps]
+    actions = {step["uses"]: step for step in parsed if "uses" in step}
+    expected_actions = {
+        "actions/checkout",
+        "actions/setup-python",
+        "actions/setup-node",
+        "astral-sh/setup-uv",
+        "pnpm/action-setup",
+    }
+    assert len(actions) == len(expected_actions)
+    for use in actions:
+        assert isinstance(use, str)
+        repository, revision = use.split("@")
+        assert repository in expected_actions and re.fullmatch("[0-9a-f]{40}", revision)
+    node = next(step for use, step in actions.items() if str(use).startswith("actions/setup-node@"))
+    pnpm = next(step for use, step in actions.items() if str(use).startswith("pnpm/action-setup@"))
+    assert mapping(node["with"])["node-version-file"] == "ui/package.json"
+    assert mapping(pnpm["with"])["package_json_file"] == "ui/package.json"
+    commands = [step["run"] for step in parsed if "run" in step]
+    assert all(isinstance(command, str) for command in commands)
+    required = [
+        'uv pip install -e ".[dev]"',
+        "uv sync --frozen --extra dev",
+        "pnpm --dir ui install --frozen-lockfile",
+        "pnpm --dir ui build",
+        "uv run --no-sync ruff check src tests",
+        "uv run --no-sync pytest -v tests/",
+    ]
+    indexes = [commands.index(command) for command in required]
+    assert indexes == sorted(indexes)
+    assert any(
+        isinstance(command, str) and command.startswith("uv venv --python ")
+        for command in commands[: indexes[0]]
+    )
+    chromium = [
+        step
+        for step in parsed
+        if isinstance(step.get("run"), str) and "playwright install" in str(step["run"])
+    ]
+    assert len(chromium) == 2
+    assert {(step["if"], step["run"]) for step in chromium} == {
+        (
+            "runner.os == 'Linux'",
+            "uv run --no-sync python -m playwright install --with-deps chromium",
+        ),
+        ("runner.os != 'Linux'", "uv run --no-sync python -m playwright install chromium"),
+    }
+    assert "secrets." not in text and "--run-judge" not in text and "--ping" not in text
+    assert not re.search(r"\b(?:npm|npx|yarn|docker)\b", "\n".join(str(c) for c in commands))
+
+
+def test_phase6_editable_source_install_spaces_unicode_and_alternate_cwd(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    checkout = tmp_path / "source checkout 轨迹"
+    checkout.mkdir()
+    for name in ("pyproject.toml", "README.md"):
+        shutil.copy2(root / name, checkout / name)
+    shutil.copytree(
+        root / "src/traceguard",
+        checkout / "src/traceguard",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    shutil.copytree(root / "ui/dist", checkout / "ui/dist")
+    elsewhere = tmp_path / "unrelated working directory"
+    elsewhere.mkdir()
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("TRACEGUARD_")
+        and key
+        not in {
+            "GEMINI_API_KEY",
+            "GROQ_API_KEY",
+            "GOOGLE_API_KEY",
+            "PYTHONPATH",
+            "PYTHONHOME",
+        }
+    }
+    environment["PYTHONUTF8"] = "1"
+    # Reuse the checked environment's dependencies without installing or calling services.
+    paths = sysconfig.get_paths()
+    environment["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([paths["purelib"], paths["platlib"]]))
+    environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    environment.pop("PYTEST_ADDOPTS", None)
+    environment.pop("PYTEST_PLUGINS", None)
+    uv = shutil.which("uv")
+    assert uv is not None
+    venv = tmp_path / "isolated environment"
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    executable = venv / ("Scripts/traceguard.exe" if os.name == "nt" else "bin/traceguard")
+
+    def run(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(
+            args,
+            cwd=elsewhere,
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result
+
+    run([uv, "venv", "--python", sys.executable, str(venv)])
+    run(
+        [
+            uv,
+            "pip",
+            "install",
+            "--offline",
+            "--no-deps",
+            "--python",
+            str(python),
+            "-e",
+            str(checkout),
+        ]
+    )
+    run(
+        [
+            str(python),
+            "-c",
+            "import sys,pathlib,traceguard; "
+            "source=pathlib.Path(traceguard.__file__).resolve(); "
+            "assert source.is_relative_to(pathlib.Path(sys.argv[1]))",
+            str(checkout / "src"),
+        ]
+    )
+    database = tmp_path / "private data" / "demo.db"
+    command = [str(executable), "--db", str(database)]
+    run([*command, "--help"])
+    for name in ("seed", "doctor", "ui", "ingest", "calibrate", "export-tests", "export-dataset"):
+        run([*command, name, "--help"])
+    first = json.loads(run([*command, "seed"]).stdout)
+    second = json.loads(run([*command, "seed"]).stdout)
+    assert first["inserted"] == 15 and second["duplicates"] == 15 and second["inserted"] == 0
+    doctor = json.loads(run([*command, "doctor"]).stdout)
+    assert all(doctor["required_checks"].values()) and doctor["remote_judge_enabled"] is False
+    output = tmp_path / "private exports"
+    output.mkdir()
+    tests = output / "test_portable.py"
+    dataset = output / "golden.jsonl"
+    assert json.loads(run([*command, "export-tests", "--out", str(tests)]).stdout)["written"] == 3
+    result = run([str(python), "-m", "pytest", "-q", str(tests)])
+    assert "3 passed" in result.stdout
+    assert (
+        json.loads(run([*command, "export-dataset", "--out", str(dataset)]).stdout)["written"] == 3
+    )
+    assert len(dataset.read_text(encoding="utf-8").splitlines()) == 3
+    (tmp_path / "source-install-proof.json").write_text(
+        json.dumps(
+            {
+                "python": sys.version.split()[0],
+                "platform": sys.platform,
+                "source_install": "editable, spaces and Unicode",
+                "dependencies": "reuse checked environment; offline editable build",
+                "alternate_cwd": True,
+                "seed_inserted": 15,
+                "seed_duplicates": 15,
+                "exported_pytest": "3 passed",
+                "dataset_rows": 3,
+                "required_checks": doctor["required_checks"],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )

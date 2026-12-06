@@ -23,6 +23,7 @@ __pycache__/
 /ui/dist/
 /datasets/
 /private_datasets/
+/.traceguard-demo/
 /traceguard-golden.jsonl
 /playwright-report/
 /test-results/

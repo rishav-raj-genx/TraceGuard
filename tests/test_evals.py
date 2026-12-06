@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Iterator, Sequence
@@ -75,6 +76,44 @@ def objects(value: JsonValue) -> list[dict[str, JsonValue]]:
 def string(value: JsonValue) -> str:
     assert isinstance(value, str)
     return value
+
+
+@pytest.fixture
+def sqlite_lifecycle(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[sqlite3.Connection]]:
+    opened: list[sqlite3.Connection] = []
+    original = sqlite3.connect
+
+    def connect(
+        database: str | Path,
+        timeout: float = 5.0,
+        detect_types: int = 0,
+        isolation_level: str | None = "",
+        check_same_thread: bool = True,
+        factory: type[sqlite3.Connection] = sqlite3.Connection,
+        cached_statements: int = 128,
+        uri: bool = False,
+    ) -> sqlite3.Connection:
+        connection = original(
+            database,
+            timeout=timeout,
+            detect_types=detect_types,
+            isolation_level=isolation_level,
+            check_same_thread=check_same_thread,
+            factory=factory,
+            cached_statements=cached_statements,
+            uri=uri,
+        )
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    yield opened
+    for connection in opened:
+        try:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                connection.execute("SELECT 1")
+        finally:
+            connection.close()
 
 
 @pytest.fixture(autouse=True)

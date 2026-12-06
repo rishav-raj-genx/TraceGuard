@@ -1,58 +1,53 @@
 # TraceGuard state
 
-## Progress
-- 2026-12-06: Phase 5 complete; P5-A through P5-F PASS on the named reference machine.
-- GO for next prompt 6.1 in a fresh Phase 6 chat; no Phase 6 implementation performed.
-- User authorized committing and pushing the Phase 0-5 implementation to origin/main; no new dependencies or model downloads.
+## Delivery status
+- 2026-12-07 Phase 6 audit: P6-A/B/C/D/E locally supported; P6-F NO-GO because prior C0 cold-load misses remain unresolved.
+- Latest timing run passes, but the unchanged bundle previously failed; no performance exception was accepted and no reliable fix was retained.
+- User authorized committing and pushing this audit. No deployment, new dependency, schema change or model substitution; hosted CI results are not yet verified.
 
-## Completed files and repairs
-- UI: ui/{index.html,vite.config.ts}; ui/src/{main.tsx,types.ts,api.ts,App.tsx,styles.css,components/TraceList.tsx,components/SpanWaterfall.tsx,components/ReviewPane.tsx}.
-- Browser fixtures, real-server journeys, fault injection, SDK-boundary provider cases and benchmark: tests/test_e2e.py.
-- Exact calendar/microsecond guards, same-origin interception, complete cohort labels, truthful health/errors and dead CSS removal verified.
-- Startup: canonical HealthResponse/TracePage/TraceDetail snapshot in escaped inert JSON; private no-store HTML; guards and 5 real-API fallback cases.
-- Performance: synchronous initial React commit, preloaded React vendor chunk, eager compilation of the entry only, high-priority entry/preload, deterministic startup number formatting.
-- Local system font stack and pane containment reduce layout work; no empty-cohort calibration state update or provider requests on startup.
-- server.py prerequisite: bounded <=512 KiB hashed-asset response in the existing worker; immutable cache, MIME/ETag/Last-Modified/HEAD/range and rebuild races verified.
-- Earlier prerequisite: storage.py ReviewValidationError + server.py private 422 mapping; test_storage.py/test_server_cli.py prove atomic preservation after scrubbed-rule collisions.
-- C3/C7 API fields/routes unchanged; CSP remains self-only; no inline executable bundle, isolation headers, compression or HTTP-preload experiments retained.
+## Completed scope
+- Tests: tests/{test_e2e.py,test_server_cli.py,test_evals.py}; complete persisted pipeline, security, resource cleanup, portable install and CI validation.
+- Docs/config: README.md, .env.example comments, .gitignore private demo output, .github/workflows/traceguard-evals.yml, STATE.md.
+- Runtime/UI files and dependency locks are unchanged. Offscreen layout, eager-vendor compilation, render-blocking and single-bundle experiments were reverted after unsuccessful measurements.
+- Locked SQLite schema 1, C3 snake_case models, C7 routes/error envelopes and C8 commands/keyboard semantics remain unchanged.
 
-## Verification
-- Environment removed TRACEGUARD_TARGET/GEMINI_API_KEY/GROQ_API_KEY/GOOGLE_API_KEY; UV_CACHE_DIR=/tmp/traceguard-uv-cache.
-- uv run --no-sync ruff check src tests -> exit 0.
-- pnpm --dir ui typecheck; pnpm --dir ui build -> exit 0; browser tests serve that production build.
-- uv run --no-sync pytest -v tests/test_e2e.py tests/test_server_cli.py --basetemp=/tmp/traceguard-p55-verified-targeted -> 628 passed; later rebuild-race check -> 1 passed.
-- uv run --no-sync pytest -v tests/ --basetemp=/tmp/traceguard-p55-closed -> 1487 passed in 55.81s; zero failures/skips.
-- Counts: 67 browser/client, 562 server/CLI, 246 eval, 279 scrubber, 149 storage, 102 adapter, 79 collector, 3 generated.
-- One existing multiprocessing fork/thread DeprecationWarning; no warnings suppressed. Log: /tmp/traceguard-p55-closed.log.
-- git diff --check; git status --short; scoped untracked-file whitespace passed; prior untracked implementation preserved.
-- uv.lock SHA-256 unchanged: e50e6fedcdfc9dc036a2e87e8c4f374923f468cad243cc89047f6543c61881b8.
+## Verified commands and counts
+- Test processes removed TRACEGUARD_TARGET/GEMINI_API_KEY/GROQ_API_KEY/GOOGLE_API_KEY; UV_CACHE_DIR=/tmp/traceguard-uv-cache.
+- uv sync --frozen --extra dev; pnpm --dir ui install --frozen-lockfile -> exit 0.
+- uv run --no-sync ruff check src tests; pnpm --dir ui typecheck; pnpm --dir ui build -> exit 0.
+- uv run --no-sync pytest -v tests/ --basetemp=/tmp/traceguard-p65-final -> 1496 passed, 0 failed, 0 skipped in 69.70s; exit 0.
+- Counts: generated 3; adapters 102; collector 79; browser/client 71; evals 246; scrubber 279; server/CLI 567; storage 149.
+- One existing multiprocessing fork/thread DeprecationWarning, unsuppressed. Full log: /tmp/traceguard-p65-final.log.
+- PyYAML safe_load and workflow structural/action/matrix/env/command-order checks passed; git diff --check passed.
+- macOS Python 3.14.8: isolated uv sync --frozen --extra dev succeeded; targeted portable/config/help/concurrency tests -> 15 passed, 552 deselected, 0 failed/skipped.
 
-## Browser and interaction evidence
-- Temp seeded file-backed SQLite, built dist, ephemeral loopback uvicorn, condition readiness, guaranteed teardown and exact-origin interception.
-- 66 routed contexts: 483 app requests; zero external requests or uncaught page errors. Intentional fault cases recorded separately.
-- 15-seed navigation -> durable review -> revisit -> golden download: 9 requests, zero console/HTTP/network errors or provider calls.
-- Desktop 1440x1000 and phones 320x640/375x812: independent scrolling, no body overflow, 240-level hierarchy, 18000-character payloads and reduced motion.
-- Desktop/mobile/focus screenshots inspected under /tmp/traceguard-p55-closed/; native readiness additionally verifies the E shortcut on all 61 benchmark navigations.
-- J/K navigate across page boundaries; G/B label; E focuses correction; uppercase supported. Letters ignore editable ancestors, modifiers and IME.
-- Cmd/Ctrl+Enter saves inside all 5 editable focus types except composition; 50 letter-key assertions, single-save lock, listener cleanup and Save/Discard/Cancel proven.
-- Edits during save survive; unchanged fields consume server-normalized values; SQLite durability, private 422 failures, real download bytes and exported pytest pass.
-- Explicit judge only; unavailable/success/failure and actual stored cohort selection/N/A/sample warnings tested with SDK-boundary provider mocks.
+## Integration, security and interaction proof
+- One file-backed WAL DB: 20 nested sync/async SDK roots + all three adapters parsed/ingested twice + direct API -> 24 traces, 56 spans, 24 reviews, 20 transport-mocked judgments.
+- Server restart preserves complete saved reviews/judgments, calibration and byte-identical exports; all tracked SQLite connections close; owned server threads/sockets terminate.
+- Fixed cohort expected/actual TP=8/FN=2/TN=9/FP=1, N=20; recall .8, specificity .9, precision 8/9, accuracy .85, F1 16/19, kappa .7; excluded=4, small-sample warning.
+- Export subprocesses: fixture 10 pass; sync/async passing targets 10 pass each; sync/async failing targets 10 fail each as required, with network/import guards and no fallback.
+- Synthetic canaries absent from DB/WAL/responses/judge wire/export/logs; production CSP keeps XSS in names/output/corrections/rules inert.
+- Real HTTP proves Host/Origin/simple/CORS rejection, fixed/chunked 2 MiB limits, traversal/symlink/API collisions, unavailable DB/provider and missing UI behavior.
+- Eight concurrent SDK roots and HTTP reviews share at most four connections; disconnected partial/no-body ingest writes nothing; prior cancellation/provider-deadline tests remain green.
+- Original 66 browser contexts: 483 app requests, zero external requests/page exceptions; 13 console resource errors belong to deliberate fault cases. Clean offline journey and benchmark have zero console/HTTP/page errors.
+- New pipeline: 20 browser requests across two contexts, no external/console/page/HTTP errors; one expected aborted obsolete calibration request retained explicitly.
+- Desktop 1440x1000 and phones 320x640/375x812 screenshots inspected; independent scrolling, focus/IME/editable guards, shortcuts, durable save, rules, unsaved-work guard and truthful cohort/errors/downloads pass.
+- Proof: /tmp/traceguard-p65-final/test_phase6_complete_pipeline_0/phase6-proof.json; security-proof.json is in test_phase6_real_http_security0/.
 
-## Performance: final C0 gate, milliseconds (p50/p95)
-- Apple M2, 8 cores, 16 GiB; macOS 26.6.2 arm64; Chromium 159.0.8154.6 / Playwright 1.65.3 headless, 1440x1000, default flags, no throttling.
-- Python 3.12.13 / SQLite 3.53.1; Node 24.19.0 / pnpm 11.24.0; final load average recorded in raw JSON.
-- Ready conditions unchanged: 15 list rows, selected detail/review/health loaded, usable editor, keyboard listener committed and actual first contentful presentation.
-- Precision correction: native CDP firstContentfulPaint minus native NavigationStart; max with reviewer commit; no guessed/subtracted offset. Both browser marks retained.
-- All 60 native presentations follow reviewer commit and match browser FCP within its 4 ms rounding interval; DOM/keyboard readiness independently asserted.
-- Cold: 30 fresh empty HTTP-cache contexts; shared browser/server/OS file cache. Native ready/FCP 46.34/48.15 -> PASS <50 ms.
-- Warm: 30 fresh-document navigations in one primed context, one unmeasured prime. Native ready/FCP 19.95/23.42 -> PASS <50 ms.
-- Coarsened browser ready/FCP retained for comparison: cold 48/52; warm 22/24. This is the same presentation event, not an earlier asset/DOM-only substitute.
-- HTML responseEnd cold 3.50/5.60, warm 3.70/6.20; TTFB cold 1.70/1.90, warm 1.70/2.00; download both 0.20/0.30.
-- Max JS asset duration cold 6.40/7.70, warm 0/0; CSS cold 6.10/7.50, warm 0/0. Cold cache hits 0/90; warm 90/90.
-- CDP Fetch denies every other origin with cache enabled: 154 network requests; zero external/console/page/HTTP errors. p95: nearest rank, sample 29/30.
-- Raw 60 samples, both clocks, resources/cache/runtime metadata: /tmp/traceguard-p55-closed/test_phase5_navigation_benchma0/performance.json.
+## CI, README and platform evidence
+- Four standard hosted jobs configured: Linux Python 3.11/3.14, macOS/Windows 3.14; Node/pnpm from UI metadata, five verified full action SHAs (Node 24), read-only permissions and 20-minute timeout/concurrency.
+- CI orders uv venv -> editable dev install -> frozen sync -> frozen UI install/build -> OS-specific Chromium install -> Ruff/full pytest; no secrets or enabled user target/provider.
+- Source-install regression passes on macOS 3.12/3.14 with spaces/Unicode/alternate cwd; it reuses checked dependencies locally and performs an offline editable build.
+- README walkthrough: real CLI seed/doctor/UI -> browser save/reload -> export -> 3 fixture pytest passes -> 3 JSONL rows; exact Bash/zsh environment blocks and sync/async SDK example (2 traces, 10 tokens each) executed.
+- CLI UI SIGINT exits 1 with safe Interrupted diagnostic; owned process is reaped. Walkthrough: /tmp/traceguard-p65-walkthrough-complete/proof.json.
+- Local audit did not execute Linux/Windows, the full Python 3.14 browser suite or PowerShell; hosted matrix results remain unverified. No three-OS or live credentialed provider/account free-tier claim.
 
-## Caveats and next step
-- Measurements are reference-specific; cold p95 margin is 1.85 ms. Windows/Linux/other browsers and hardware remain unrun; no universal timing/branch-coverage claim.
-- No live credentialed generation, provider account/free-tier/availability validation or model substitution; defaults remain disabled per C0.
-- Next: Prompt 6.1, independently audit P5-A through P5-F using the documented native presentation clock and retained coarsened comparison values.
+## Performance and remaining action
+- Reference: Apple M2 8 cores/16 GiB, macOS 26.6.2 arm64, Python 3.12.13/SQLite 3.53.1, Node 24.19.0/pnpm 11.24.0, Chromium 159.0.8154.6/Playwright 1.65.3, headless 1440x1000, default flags/no throttling.
+- 30 fresh empty HTTP-cache contexts plus 30 fresh-document warm navigations after one prime; shared browser/server/OS file cache. Nearest-rank p95 is sample 29/30.
+- Final native presented-ready/FCP p50/p95 ms: cold 46.73/48.42; warm 21.28/24.44. Coarsened browser ready/FCP: cold 48/52; warm 24/28. Same readiness event, no timing offset/substitution.
+- HTML responseEnd cold 3.30/4.50, warm 4.25/6.30; max JS cold 6.70/8.30, warm 0/0; CSS cold 6.25/7.40, warm 0/0. Cache hits cold 0/90, warm 90/90; zero external/console/page/HTTP benchmark errors.
+- Native CDP FCP minus NavigationStart follows reviewer/list/detail/review/health/keyboard commit; actual E shortcut verified on all benchmark navigations. Load averages and all 60 raw samples retained in /tmp/traceguard-p65-final/test_phase5_navigation_benchma0/performance.json.
+- Prior unchanged-bundle cold p95 52.16/53.83 ms failed C0; evidence remains in /tmp/traceguard-p62-{verified,final}/. The latest passing run does not resolve this variance or count as user acceptance.
+- Provider defaults stay disabled: gemini-2.5-flash auto-routing/deprecation and llama-3.3-70b-versatile free/developer retirement rechecked in official docs 2026-12-07; README links sources. No generation calls or automatic replacement.
+- Next action: fix the unresolved cold reviewer-ready performance or obtain explicit acceptance of the measured limitation; then reassess local delivery. External OS/browser/provider verification remains separately pending.

@@ -1,0 +1,77 @@
+name: TraceGuard local evals
+
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: traceguard-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evals:
+    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: '3.11'
+          - os: ubuntu-latest
+            python: '3.14'
+          - os: macos-latest
+            python: '3.14'
+          - os: windows-latest
+            python: '3.14'
+    env:
+      PYTHONUTF8: '1'
+      TRACEGUARD_ALLOW_REMOTE_JUDGE: 'false'
+      TRACEGUARD_OLLAMA_MODEL: ''
+      TRACEGUARD_TARGET: ''
+      GEMINI_API_KEY: ''
+      GROQ_API_KEY: ''
+      GOOGLE_API_KEY: ''
+    steps:
+      # Release tags and action.yml node24 runtimes verified 2026-12-07.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.12.4'
+          enable-cache: true
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: ui/package.json
+          run_install: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ui/package.json
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: Create Python environment
+        run: uv venv --python "${{ matrix.python }}"
+      - name: Install editable development package
+        run: uv pip install -e ".[dev]"
+      - name: Install exact locked versions
+        run: uv sync --frozen --extra dev
+      - name: Verify editable installation
+        run: uv run --no-sync python -c "import importlib.metadata,json; assert json.loads(importlib.metadata.distribution('traceguard').read_text('direct_url.json'))['dir_info']['editable']"
+      - run: pnpm --dir ui install --frozen-lockfile
+      - run: pnpm --dir ui typecheck
+      - run: pnpm --dir ui build
+      - name: Install Chromium and Linux system libraries
+        if: runner.os == 'Linux'
+        run: uv run --no-sync python -m playwright install --with-deps chromium
+      - name: Install Chromium on macOS or Windows
+        if: runner.os != 'Linux'
+        run: uv run --no-sync python -m playwright install chromium
+      - run: uv run --no-sync ruff check src tests
+      - run: uv run --no-sync pytest -v tests/
