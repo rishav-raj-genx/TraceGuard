@@ -602,21 +602,45 @@ def test_wal_reader_is_not_blocked_by_an_uncommitted_writer(tmp_path: Path) -> N
 
 
 def test_busy_database_honors_five_second_timeout_and_closes_failed_connection(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = tmp_path / "busy.db"
     store = get_storage(path)
     store.initialize()
     store.close()
+    original_connect = sqlite3.connect
+    connections: list[sqlite3.Connection] = []
+    statements: list[str] = []
+
+    def connect(database: Path, *, timeout: float, check_same_thread: bool) -> sqlite3.Connection:
+        assert timeout == 5 and not check_same_thread
+        connection = original_connect(
+            database, timeout=timeout, check_same_thread=check_same_thread
+        )
+        connections.append(connection)
+        connection.set_trace_callback(statements.append)
+        return connection
+
     with _raw(path) as locker:
         locker.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(module.sqlite3, "connect", connect)
         started = time.monotonic()
-        with pytest.raises(StorageError, match="^Storage operation failed$"):
+        with pytest.raises(StorageError, match="^Storage operation failed$") as failure:
             store.initialize()
         elapsed = time.monotonic() - started
-        assert 4.5 <= elapsed < 8
+        # Wall time includes runner descheduling and filesystem setup as well as the busy wait.
+        assert 4.5 <= elapsed < 15
+        assert "PRAGMA busy_timeout=5000" in statements and "BEGIN IMMEDIATE" in statements
+        cause = failure.value.__context__
+        assert isinstance(cause, sqlite3.OperationalError)
+        assert cause.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+        assert len(connections) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connections[0].execute("SELECT 1")
         locker.rollback()
     store.initialize()
+    assert len(connections) == 2
+    assert connections[1].execute("PRAGMA busy_timeout").fetchone()[0] == 5000
 
 
 def test_close_waits_for_active_lease_without_closing_it_mid_operation(tmp_path: Path) -> None:
