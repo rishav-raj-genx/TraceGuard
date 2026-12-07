@@ -8,6 +8,7 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 
@@ -487,14 +488,17 @@ def create_app(settings: Settings | None = None, storage: Storage | None = None)
             if allowed:
                 raise HTTPException(405, headers={"Allow": ", ".join(sorted(allowed))})
             raise HTTPException(404)
-        if _local_path(settings.ui_dist, path) is None:
+        asset = _local_path(settings.ui_dist, path)
+        if asset is None:
             raise HTTPException(404)
-        asset = _asset(settings.ui_dist, path)
-        if asset is not None and path != "index.html":
+        try:
+            metadata = asset.stat()
+        except OSError:
+            metadata = None
+        if metadata is not None and S_ISREG(metadata.st_mode) and path != "index.html":
             headers = {"Cache-Control": "public, max-age=31536000, immutable"} if re.fullmatch(
                 r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8,}\.(?:js|css)", path
             ) else {}
-            metadata = asset.stat()
             response = FileResponse(asset, headers=headers, stat_result=metadata)
             if headers and metadata.st_size <= 512 * 1024 and "range" not in request.headers:
                 with asset.open("rb") as handle:

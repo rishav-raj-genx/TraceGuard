@@ -1,4 +1,6 @@
 @import "tailwindcss" source("./");
+/* These are TypeScript identifiers, not classes used by this UI. */
+@source not inline("filter transform");
 
 :root {
   font-family: Arial, "Helvetica Neue", "Segoe UI", system-ui, sans-serif;

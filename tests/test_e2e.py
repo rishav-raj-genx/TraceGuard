@@ -28,6 +28,7 @@ import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 from playwright.sync_api import Browser, CDPSession, Page, Request, Route, expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError
 from pydantic import BaseModel, ConfigDict
 from test_evals import Harness, reply, run_generated
 from test_evals import sqlite_lifecycle as sqlite_lifecycle
@@ -1886,6 +1887,75 @@ def sysctl_value(name: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def offline_browser_session(
+    tab: Page, origin: str, external: list[str], paused_documents: list[str]
+) -> CDPSession:
+    session = tab.context.new_cdp_session(tab)
+    session.send("Network.enable")
+    session.send("Network.setBlockedURLs", {"urlPatterns": [
+        {"urlPattern": origin + "/*", "block": False},
+        {"urlPattern": "*://*:*/*", "block": True},
+    ]})
+
+    def document(event: dict[str, object]) -> None:
+        request_id, request = event.get("requestId"), event.get("request")
+        assert isinstance(request_id, str) and isinstance(request, dict)
+        url = request.get("url")
+        assert isinstance(url, str)
+        paused_documents.append(url)
+        if (urlsplit(url).scheme, urlsplit(url).netloc) == (
+            urlsplit(origin).scheme, urlsplit(origin).netloc
+        ):
+            session.send("Fetch.continueRequest", {"requestId": request_id})
+        else:
+            external.append(url)
+            session.send("Fetch.failRequest", {
+                "requestId": request_id, "errorReason": "BlockedByClient",
+            })
+
+    # Native blocking covers subresources; document navigations need a separate gate.
+    session.on("Fetch.requestPaused", document)
+    session.send("Fetch.enable", {"patterns": [{"resourceType": "Document"}]})
+    session.send("Network.setCacheDisabled", {"cacheDisabled": False})
+    return session
+
+
+def test_offline_browser_policy_blocks_other_origins_before_network(
+    browser: Browser, live_server: LiveServer,
+) -> None:
+    external: list[str] = []
+    paused: list[str] = []
+    failures: list[dict[str, object]] = []
+    context = browser.new_context(service_workers="block")
+    try:
+        tab = context.new_page()
+        session = offline_browser_session(tab, live_server.url, external, paused)
+        session.on("Network.loadingFailed", lambda event: failures.append(event))
+        forbidden = [
+            live_server.url.replace("127.0.0.1", "localhost") + "/",
+            f"http://127.0.0.1:{1 if urlsplit(live_server.url).port != 1 else 2}/",
+            live_server.url.replace("http:", "https:") + "/",
+            live_server.url.replace("127.0.0.1", "127.0.0.1.probe.invalid") + "/",
+            "http://traceguard-probe.invalid/",
+        ]
+        for url in forbidden:
+            assert tab.evaluate(
+                "url => fetch(url).then(() => false).catch(() => true)", url
+            )
+            assert failures[-1].get("blockedReason") == "inspector"
+        response = tab.goto(live_server.url)
+        assert response is not None and response.status == 200
+        tab.wait_for_function("() => document.querySelector('main[data-reviewer-ready=true]')")
+        assert tab.evaluate("() => fetch('/api/health').then(response => response.status)") == 200
+        assert not external and len(paused) == 1
+        for url in forbidden:
+            with pytest.raises(PlaywrightError, match="ERR_BLOCKED_BY_CLIENT"):
+                tab.goto(url)
+        assert external == forbidden and len(paused) == len(forbidden) + 1
+    finally:
+        context.close()
+
+
 def test_phase5_navigation_benchmark(
     browser: Browser, live_server: LiveServer, sdk_provider: Harness, tmp_path: Path
 ) -> None:
@@ -1898,12 +1968,13 @@ def test_phase5_navigation_benchmark(
     console_errors: list[str] = []
     page_errors: list[str] = []
     http_errors: list[str] = []
-    intercepted: list[str] = []
+    paused_documents: list[str] = []
+    observed_requests: list[str] = []
     sessions: dict[Page, CDPSession] = {}
     presentations: dict[Page, float] = {}
 
     def instrument(tab: Page) -> None:
-        session = tab.context.new_cdp_session(tab)
+        session = offline_browser_session(tab, live_server.url, external, paused_documents)
         sessions[tab] = session
         session.send("Page.enable")
         session.send("Page.setLifecycleEventsEnabled", {"enabled": True})
@@ -1917,27 +1988,19 @@ def test_phase5_navigation_benchmark(
 
         session.on("Page.lifecycleEvent", presented)
 
-        def local_only(event: dict[str, object]) -> None:
-            request_id = event.get("requestId")
+        def observe(event: dict[str, object]) -> None:
             request = event.get("request")
-            assert isinstance(request_id, str) and isinstance(request, dict)
+            assert isinstance(request, dict)
             url = request.get("url")
             assert isinstance(url, str)
-            intercepted.append(url)
-            if (urlsplit(url).scheme, urlsplit(url).netloc) == (
+            observed_requests.append(url)
+            if (urlsplit(url).scheme, urlsplit(url).netloc) != (
                 "http",
                 urlsplit(live_server.url).netloc,
             ):
-                session.send("Fetch.continueRequest", {"requestId": request_id})
-            else:
                 external.append(url)
-                session.send(
-                    "Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"}
-                )
 
-        session.on("Fetch.requestPaused", local_only)
-        session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
-        session.send("Network.setCacheDisabled", {"cacheDisabled": False})
+        session.on("Network.requestWillBeSent", observe)
         tab.on(
             "console",
             lambda message: (
@@ -2063,7 +2126,8 @@ def test_phase5_navigation_benchmark(
             "cold": "30 fresh browser contexts with empty HTTP cache; "
             "same browser/server and OS file cache",
             "warm": "30 fresh-document navigations in one context after one unmeasured prime",
-            "interception": "CDP Fetch, exact app origin only; HTTP cache explicitly enabled",
+            "network_policy": "native exact-origin subresource blocking plus a Document-only "
+            "Fetch gate; HTTP cache enabled; no debugger round-trip on CSS/JS/API requests",
             "ready": "first contentful paint after full list/detail/review/health and keyboard "
             "listener commit; fallback API loading uses a post-animation-frame task",
             "presentation_clock": "native CDP main-frame firstContentfulPaint minus native "
@@ -2074,7 +2138,8 @@ def test_phase5_navigation_benchmark(
         "warm": timing_summary(warm),
         "cold_samples": [sample.model_dump() for sample in cold],
         "warm_samples": [sample.model_dump() for sample in warm],
-        "intercepted_requests": len(intercepted),
+        "observed_requests": len(observed_requests),
+        "paused_documents": len(paused_documents),
         "external_requests": external,
         "console_errors": console_errors,
         "page_errors": page_errors,

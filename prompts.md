@@ -26,6 +26,8 @@ All capture, storage, review, seed, fixture regressions, and stored-result calib
 
 The UI's **under 50 ms** load target measures navigation start to reviewer-ready (list rendered, initially selected trace loaded, controls usable) on a named reference machine with the 15 seed traces. Report cold-cache and warm-cache p50/p95 separately, targeting p95 <50 ms for both; also report HTML/asset response time and first contentful paint. Fast HTTP responses alone do not prove fast UI loading. Offline means WAN blocked while loopback remains reachable. Zero external browser requests is mandatory. A missed load-time target remains NO-GO until fixed or explicitly accepted by the user; never fabricate or silently redefine the benchmark.
 
+Timing instrumentation must preserve those readiness/cache semantics and enforce the exact app-origin boundary for both documents and subresources. Use browser-native subresource blocking with a separate document navigation gate, verified by forbidden-origin probes; synchronous debugger pauses on every local CSS/JS/API request add measurement overhead and belong in functional/fault-injection tests rather than timing runs. Retain and label earlier measurements when correcting instrumentation; compare application changes under the same corrected policy.
+
 ### C1 — Repository, dependencies, and commands
 
 Preserve every named path below. Minimal build prerequisites omitted from the original blueprint are listed explicitly; do not introduce additional application modules or frameworks.

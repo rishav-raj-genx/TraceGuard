@@ -1962,6 +1962,26 @@ class TestLocalAPI:
 
 @pytest.mark.usefixtures("api_offline")
 class TestLocalStatic:
+    def test_safe_internal_asset_symlink_preserves_get_head_and_range(
+        self, api_settings: Settings,
+    ) -> None:
+        assets = api_settings.ui_dist / "assets"
+        content = b"export const local = 'safe';"
+        target = assets / "original-12345678.js"
+        target.write_bytes(content)
+        (assets / "alias-87654321.js").symlink_to(target)
+        with TestClient(create_app(api_settings), base_url="http://localhost:8765") as client:
+            original = client.get("/assets/original-12345678.js")
+            response = client.get("/assets/alias-87654321.js")
+            assert response.status_code == 200 and response.content == content
+            assert response.headers["etag"] == original.headers["etag"]
+            assert response.headers["content-type"] == original.headers["content-type"]
+            head = client.head("/assets/alias-87654321.js")
+            assert head.status_code == 200 and not head.content
+            assert head.headers["content-length"] == str(len(content))
+            partial = client.get("/assets/alias-87654321.js", headers={"Range": "bytes=1-3"})
+            assert partial.status_code == 206 and partial.content == content[1:4]
+
     def test_hashed_asset_rebuild_race_uses_current_bytes_and_metadata(
         self, api_settings: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3854,6 +3874,76 @@ def test_phase6_disconnected_ingestion_does_not_write_or_log_input(
         assert client.post("/api/ingest", json={"traces": [_api_bundle()]}).status_code == 200
         assert client.get("/api/traces").json()["total"] == 1
     assert "sensitive-canary" not in caplog.text
+
+
+def test_readme_private_setup_preserves_settings_and_disables_providers(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    blocks = dict(re.findall(
+        r"```(sh|powershell)\n(# traceguard-private-environment\n.*?)\n```",
+        (root / "README.md").read_text(encoding="utf-8"), re.DOTALL,
+    ))
+    assert set(blocks) == {"sh", "powershell"}
+    candidates = ("pwsh", "powershell") if os.name == "nt" else ("bash", "zsh")
+    shells = [path for name in candidates if (path := shutil.which(name)) is not None]
+    assert shells, "A documented platform shell must be available"
+    canary = "synthetic-doc-environment-canary"
+    private_names = ("TRACEGUARD_TARGET", "GEMINI_API_KEY", "GROQ_API_KEY", "GOOGLE_API_KEY")
+    for index, executable in enumerate(shells):
+        work = tmp_path / f"README work 界面 with spaces {index}"
+        work.mkdir()
+        example = (root / ".env.example").read_bytes()
+        (work / ".env.example").write_bytes(example)
+        (work / "probe.py").write_text(
+            "import json, os\n"
+            "from pathlib import Path\n"
+            "from traceguard.config import load_settings\n"
+            "settings = load_settings(Path('.env'))\n"
+            "print(json.dumps({'db': str(settings.db_path), "
+            "'remote_disabled': not settings.allow_remote_judge, "
+            "'local_model_disabled': settings.ollama_model == '', "
+            "'target_absent': not os.getenv('TRACEGUARD_TARGET'), "
+            "'provider_env_absent': all(name not in os.environ for name in "
+            "('GEMINI_API_KEY', 'GROQ_API_KEY', 'GOOGLE_API_KEY'))}))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            command = [executable, "-NoProfile", "-NonInteractive", "-Command",
+                       blocks["powershell"] + '\n& $env:TRACEGUARD_DOC_PYTHON probe.py']
+        else:
+            command = [executable, "-f", "-c",
+                       blocks["sh"] + '\n"$TRACEGUARD_DOC_PYTHON" probe.py']
+        for existing in (False, True):
+            expected = example
+            if existing:
+                expected = (
+                    "TRACEGUARD_ALLOW_REMOTE_JUDGE=true\n"
+                    "TRACEGUARD_OLLAMA_MODEL=fictional-local:installed\n"
+                    f"GEMINI_API_KEY={canary}\n"
+                ).encode()
+                (work / ".env").write_bytes(expected)
+            result = subprocess.run(
+                command, cwd=work, capture_output=True, text=True, timeout=20,
+                env={**os.environ, **dict.fromkeys(private_names, canary),
+                     "TRACEGUARD_ALLOW_REMOTE_JUDGE": "true",
+                     "TRACEGUARD_OLLAMA_MODEL": "fictional-local:installed",
+                     "TRACEGUARD_DOC_PYTHON": sys.executable, "PYTHONUTF8": "1"},
+                check=False,
+            )
+            assert result.returncode == 0, "README shell setup failed"
+            assert canary not in result.stdout + result.stderr
+            assert json.loads(result.stdout) == {
+                "db": str((work / ".traceguard-demo/traceguard.db").resolve()),
+                "remote_disabled": True, "local_model_disabled": True,
+                "target_absent": True, "provider_env_absent": True,
+            }
+            assert (work / ".env").read_bytes() == expected
+            assert (work / ".traceguard-demo").is_dir()
+            assert not (work / ".traceguard-demo/traceguard.db").exists()
+    (tmp_path / "readme-shell-proof.json").write_text(json.dumps({
+        "shells": [Path(executable).name for executable in shells],
+        "cases_per_shell": 2, "existing_settings_preserved": True,
+        "providers_disabled": True, "inherited_hooks_and_keys_cleared": True,
+    }), encoding="utf-8")
 
 
 def test_phase6_workflow_has_portable_offline_contract() -> None:
