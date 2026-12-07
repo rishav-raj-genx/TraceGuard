@@ -76,18 +76,7 @@ Use a terminal: Terminal on macOS/Linux, or PowerShell on Windows.
 | [Node.js](https://nodejs.org/en/download) | `>=24.19.0 <25` | Build the browser interface. Select Node 24. |
 | [pnpm](https://pnpm.io/installation) | `11.24.0` | Install and build the JavaScript packages. |
 
-The Node/pnpm requirements come from [ui/package.json](ui/package.json). Use those versions rather than an unrelated latest major. Follow the official installers above, then reopen the terminal if a tool is not found.
-
-Check the tools:
-
-```sh
-git --version
-uv --version
-node --version
-pnpm --version
-```
-
-For uv and the pinned pnpm, the official standalone installer commands are:
+The Node/pnpm requirements come from [ui/package.json](ui/package.json). Use those versions rather than an unrelated latest major. Install Git and Node 24 with their official platform installers above. For uv and the pinned pnpm, the official standalone installer commands are:
 
 ```sh
 curl -LsSf https://astral.sh/uv/0.12.4/install.sh | sh
@@ -103,7 +92,14 @@ Invoke-WebRequest https://get.pnpm.io/install.ps1 -UseBasicParsing | Invoke-Expr
 Remove-Item Env:PNPM_VERSION
 ```
 
-These download and run the official installation scripts; you can inspect them first. If your system blocks an installer, use another official installation method or your administrator's normal process rather than disabling security protections. Install Git and Node 24 with their platform installers, then verify all four version commands above.
+These download and run the official installation scripts; you can inspect them first. If your system blocks an installer, use another official installation method or your administrator's normal process rather than disabling security protections. Reopen the terminal after installation, then check the tools:
+
+```sh
+git --version
+uv --version
+node --version
+pnpm --version
+```
 
 ### 2. Download the project
 
@@ -183,7 +179,7 @@ The seed inserts **15 clearly synthetic traces**, including three exportable BAD
 uv run --no-sync traceguard ui --no-open
 ```
 
-Open **http://127.0.0.1:8765** in your browser. If your preserved configuration selects another port, use the address printed by the server. Keep the terminal open. Save your work, then stop the server with **Ctrl+C** when finished; committed reviews remain in SQLite. A terminal `Interrupted` message/exit 1 on Ctrl+C is the CLI's interruption status.
+Open **http://127.0.0.1:8765** in your browser. If you configured another loopback host or port in `.env` or your terminal, use that configured address instead. Keep the terminal open. Save your work, then stop the server with **Ctrl+C** when finished; committed reviews remain in SQLite. A terminal `Interrupted` message/exit 1 on Ctrl+C is the CLI's interruption status.
 
 If port 8765 is already occupied, choose another loopback port:
 
@@ -475,6 +471,18 @@ The tests use real SQLite, production browser assets, HTTP servers, exports, and
 
 The workflow covers Linux Python 3.11/3.14 and macOS/Windows Python 3.14. It creates a venv, performs the editable dev install, installs the frozen lock, builds the frozen UI, provisions the supported browser, and runs Ruff/full pytest without provider credentials. Standard hosted availability/cost depends on the repository/account; no paid runners are required by the workflow. Actual executed results are recorded in STATE rather than inferred from a configured matrix.
 
+The [verified cross-platform run](https://github.com/rishav-raj-genx/TraceGuard/actions/runs/47836524051) passed on all four jobs for source revision `0e78f4c`:
+
+| Actual execution | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Local macOS, Python 3.12 | 1,502 | 0 | 0 |
+| Hosted Linux, Python 3.11 | 1,502 | 0 | 0 |
+| Hosted Linux, Python 3.14 | 1,502 | 0 | 0 |
+| Hosted macOS, Python 3.14 | 1,502 | 0 | 0 |
+| Hosted Windows, Python 3.14 | 1,497 | 0 | 5 |
+
+Windows skips are three foreign-drive rejection cases for POSIX, one POSIX permission case, and one unavailable fork case. Native Windows paths and all production browser cases ran. The README environment recipe was executed in Bash/zsh and in available PowerShell variants on the Windows runner, including preservation of an existing `.env`. Local and hosted macOS retain one existing fork/thread deprecation warning; it is not suppressed.
+
 ### Performance acceptance
 
 The target is **navigation-to-reviewer-ready p95 <50 ms** for both 30 cold HTTP-cache contexts and 30 warm navigations, with 15 seed traces on the named reference machine. Readiness includes the actual list/detail/review/health state, usable controls, committed keyboard handling, and contentful presentation. HTTP response speed alone is insufficient.
@@ -488,6 +496,7 @@ On the Apple M2 reference machine (8 cores, 16 GiB, macOS 26.6.2, Python 3.12.13
 | Measurement | Cold p50 / p95 | Warm p50 / p95 |
 | --- | --- | --- |
 | Before the static-file fix | 46.49 / 53.87 ms | 18.90 / 22.60 ms |
+| After the fix, first separate run | 41.81 / 46.83 ms | 18.40 / 22.45 ms |
 | After the fix, full local suite | 41.53 / 45.64 ms | 18.04 / 22.01 ms |
 | Final separate confirmation | 41.63 / 44.53 ms | 20.25 / 31.56 ms |
 

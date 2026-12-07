@@ -1,8 +1,8 @@
 # TraceGuard state
 
 ## Delivery status
-- 2026-12-07: all required local functional/security/UI/performance gates PASS. No performance exception, threshold change, omitted controls, new dependency, or live provider calls.
-- Three post-fix 30-cold/30-warm reference runs pass <50 ms p95 in both groups. Current source revision still needs actual hosted matrix verification before final project handoff.
+- 2026-12-07: P6-A through P6-F PASS; GO for verified private local delivery. No performance exception, threshold change, omitted controls, new dependency or live provider calls.
+- Three post-fix 30-cold/30-warm reference runs pass <50 ms p95 in both groups; actual Linux/macOS/Windows jobs pass for code revision 0e78f4c. Core implementation complete.
 - User requested completion, a professional plain-language README with flowcharts, and free private deployment on their computer; prior commit/push authorization persists. No public deployment.
 
 ## Completed scope and contracts
@@ -35,7 +35,7 @@
 ## README and private manual deployment
 - README covers nontechnical glossary, five accessible Mermaid flowcharts, complete numbered pipeline, locked uv/pnpm setup, both shell conventions, all seven commands, SDK/adapters, both test modes, L1-L3 metrics, privacy, backup/update/troubleshooting and developer API.
 - Actual isolated walkthrough: seed -> doctor -> owned CLI UI -> browser save/reload -> export -> 3 passing fixture tests -> 3 JSONL rows; SDK example -> 2 traces/10 tokens each. No normal DB/export overwritten; CLI process ownership checked and reaped.
-- Walkthrough artifact: /tmp/traceguard-completion-walkthrough-final/proof.json; browser zero external/console/page/HTTP errors, owned CLI listener closed and process reaped. Bash/zsh blocks preserve .env and disable providers/hooks. PowerShell execution awaits current Windows CI.
+- Walkthrough artifact: /tmp/traceguard-completion-walkthrough-final/proof.json; browser zero external/console/page/HTTP errors, owned CLI listener closed and process reaped. Bash/zsh blocks preserve .env and disable providers/hooks. PowerShell recipe verified by the actual Windows CI test, including existing .env preservation and disabled providers/hooks.
 - Five diagrams parsed/rendered with isolated Mermaid 11.12.0 tooling; no project dependency added. Render evidence /tmp/traceguard-completion-diagrams/proof.json. Installer URLs/scripts inspected, not executed on a fresh machine.
 
 ## Performance evidence
@@ -48,7 +48,9 @@
 - Results describe this machine/workload, not universal latency. CI evaluates functionality/security across other hosts; the <50 ms acceptance belongs to this named reference machine.
 
 ## Hosted verification and limits
-- Previous published revision 8439b77 passed all four jobs: https://github.com/rishav-raj-genx/TraceGuard/actions/runs/47701943717. It does not prove execution of the new changes; current revision pending.
+- Verified source 0e78f4cc67811ca07db8460968088d34c9f7d430: all four hosted jobs passed, https://github.com/rishav-raj-genx/TraceGuard/actions/runs/47836524051. Logs: /tmp/traceguard-completion-ci-{linux311,linux314,macos,windows}.log.
+- Linux Python 3.11: 1502 passed in 86.40s; Linux 3.14: 1502 passed in 118.30s; macOS 3.14: 1502 passed/one fork warning in 166.47s; Windows 3.14: 1497 passed/5 skipped in 130.55s. Zero failures.
+- Windows skips: 3 foreign-drive cases for POSIX, POSIX permission and fork; native paths, all browser tests, source install and actual PowerShell setup test passed. No three-OS claim from configuration alone.
 - Workflow unchanged: Linux Python 3.11/3.14, macOS/Windows 3.14; read-only contents, bounded timeout/concurrency, verified action SHAs, editable dev install plus frozen sync, frozen UI build, supported Chromium provisioning, Ruff/full pytest; no keys/paid runners.
 - Optional live providers unverified: disabled gemini-2.5-flash is deprecated/auto-routed and llama-3.3-70b-versatile retired for free/developer usage; official sources rechecked 2026-12-07. No free-tier/account guarantee, automatic model replacement/download, public hosting or wheel-contained UI claim.
-- Next action: verify the current hosted matrix, update exact OS/shell counts, and hand off implementation complete. No Phase 7.
+- Next action: implementation complete. Hand off the README free private deployment steps. Remaining limits: optional live providers, machine-specific latency and unexecuted fresh-machine installers. No Phase 7.
