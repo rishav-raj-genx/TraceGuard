@@ -1,9 +1,12 @@
 import {
-  isCalibrationReport, isErrorResponse, isHealthResponse, isIngestResult,
+  isCalibrationReport, isErrorResponse, isGuardAuditPage, isGuardAuditVerification,
+  isGuardDecisionResponse, isGuardScenarioList, isGuardState, isHealthResponse, isIngestResult,
   isInitialSnapshot, isJudgeErrorResponse, isJudgeRun, isReview, isTraceDetail, isTracePage,
 } from "./types";
 import type {
-  CalibrationCohort, CalibrationReport, ExportRequest, Guard, HealthResponse,
+  CalibrationCohort, CalibrationReport, ExportRequest, Guard, GuardAuditPage,
+  GuardAuditVerification, GuardDecisionResponse, GuardEvaluationRequest, GuardKillSwitchUpdate,
+  GuardPolicyUpdate, GuardRuleId, GuardScenarioList, GuardState, HealthResponse,
   IngestRequest, IngestResult, InitialSnapshot, JudgeRequest, JudgeRun, Review, ReviewInput, TraceDetail, TracePage, TraceQuery,
 } from "./types";
 
@@ -27,7 +30,10 @@ export type ApiErrorCode = "network_error" | "invalid_response" | "aborted" | "s
   | "remote_judging_disabled" | "origin_forbidden" | "invalid_host"
   | "body_too_large" | "unsupported_media_type" | "internal_error"
   | "provider_rate_limited" | "provider_auth" | "provider_server_error" | "invalid_json"
-  | "invalid_content_length" | "method_not_allowed" | "http_error" | "ui_unavailable";
+  | "invalid_content_length" | "method_not_allowed" | "http_error" | "ui_unavailable"
+  | "rate_limit_exceeded" | "guard_unavailable" | "demo_capacity_reached"
+  | "public_demo_judge_disabled" | "public_demo_ingest_disabled" | "rule_not_found"
+  | "cors_rejected" | "invalid_forwarded_header";
 export class ApiError extends Error {
   constructor(
     public readonly code: ApiErrorCode,
@@ -35,6 +41,7 @@ export class ApiError extends Error {
     public readonly status: number | null = null,
     public readonly server_code: string | null = null,
     public readonly run: JudgeRun | null = null,
+    public readonly retry_after: number | null = null,
   ) { super(message); this.name = "ApiError"; }
 }
 function knownCode(code: string): ApiErrorCode {
@@ -45,7 +52,10 @@ function knownCode(code: string): ApiErrorCode {
     case "body_too_large": case "unsupported_media_type": case "internal_error":
     case "provider_rate_limited": case "provider_auth": case "provider_server_error":
     case "invalid_json": case "invalid_response": case "invalid_content_length":
-    case "method_not_allowed": case "http_error": case "ui_unavailable": return code;
+    case "method_not_allowed": case "http_error": case "ui_unavailable":
+    case "rate_limit_exceeded": case "guard_unavailable": case "demo_capacity_reached":
+    case "public_demo_judge_disabled": case "public_demo_ingest_disabled": case "rule_not_found":
+    case "cors_rejected": case "invalid_forwarded_header": return code;
     default: return "server_error";
   }
 }
@@ -72,15 +82,23 @@ async function readJson(response: Response, signal: AbortSignal | undefined): Pr
     throw new ApiError("invalid_response", "The server returned invalid JSON.", response.status);
   }
 }
+function parseRetryAfter(response: Response): number | null {
+  if (response.status !== 429) return null;
+  const raw = response.headers.get("Retry-After")?.trim();
+  if (raw === undefined || !/^\d+$/.test(raw)) return null;
+  const seconds = Number(raw);
+  return Number.isSafeInteger(seconds) ? seconds : null;
+}
 async function responseError(response: Response, signal: AbortSignal | undefined, judge: boolean): Promise<never> {
   const value = await readJson(response, signal);
+  const retryAfter = parseRetryAfter(response);
   if (judge && response.status === 503 && isJudgeErrorResponse(value)) {
-    throw new ApiError(knownCode(value.error.code), value.error.message, response.status, value.error.code, value.run);
+    throw new ApiError(knownCode(value.error.code), value.error.message, response.status, value.error.code, value.run, retryAfter);
   }
   if (isErrorResponse(value)) {
-    throw new ApiError(knownCode(value.error.code), value.error.message, response.status, value.error.code);
+    throw new ApiError(knownCode(value.error.code), value.error.message, response.status, value.error.code, null, retryAfter);
   }
-  throw new ApiError("invalid_response", "The server returned an invalid error response.", response.status);
+  throw new ApiError("invalid_response", "The server returned an invalid error response.", response.status, null, null, retryAfter);
 }
 async function send(path: string, method: "GET" | "POST" | "PUT", body: unknown, signal: AbortSignal | undefined): Promise<Response> {
   aborted(signal);
@@ -180,6 +198,45 @@ async function exportFile(kind: "tests" | "dataset", selection: ExportRequest, s
 }
 export function exportTests(selection: ExportRequest, signal?: AbortSignal): Promise<Download> { return exportFile("tests", selection, signal); }
 export function exportDataset(selection: ExportRequest, signal?: AbortSignal): Promise<Download> { return exportFile("dataset", selection, signal); }
+export async function evaluateGuard(input: GuardEvaluationRequest, signal?: AbortSignal): Promise<GuardDecisionResponse> {
+  const response = await send("/v1/guard/evaluate", "POST", input, signal);
+  if (response.status !== 200 && response.status !== 403 && response.status !== 409) {
+    return responseError(response, signal, false);
+  }
+  const value = await readJson(response, signal);
+  if (response.status !== 200 && isErrorResponse(value)) {
+    throw new ApiError(knownCode(value.error.code), value.error.message, response.status, value.error.code);
+  }
+  if (!isGuardDecisionResponse(value) || value.http_status !== response.status) {
+    throw new ApiError("invalid_response", "The server response does not match the TraceGuard contract.", response.status);
+  }
+  return value;
+}
+export function getGuardState(signal?: AbortSignal): Promise<GuardState> {
+  return request("/v1/guard/state", "GET", undefined, isGuardState, signal);
+}
+export function setKillSwitch(update: GuardKillSwitchUpdate, signal?: AbortSignal): Promise<GuardState> {
+  return request("/v1/guard/kill-switch", "POST", update, isGuardState, signal);
+}
+export function setGuardPolicy(ruleId: GuardRuleId, update: GuardPolicyUpdate, signal?: AbortSignal): Promise<GuardState> {
+  return request(`/v1/guard/policies/${encodeURIComponent(ruleId)}`, "POST", update, isGuardState, signal);
+}
+export function listGuardAudit(
+  options?: { limit?: number; before_seq?: number | null },
+  signal?: AbortSignal,
+): Promise<GuardAuditPage> {
+  const params = new URLSearchParams();
+  if (options?.limit !== undefined) params.set("limit", String(options.limit));
+  if (options?.before_seq !== undefined && options.before_seq !== null) params.set("before_seq", String(options.before_seq));
+  const suffix = params.size > 0 ? `?${params}` : "";
+  return request(`/v1/guard/audit${suffix}`, "GET", undefined, isGuardAuditPage, signal);
+}
+export function verifyGuardAudit(signal?: AbortSignal): Promise<GuardAuditVerification> {
+  return request("/v1/guard/audit/verify", "GET", undefined, isGuardAuditVerification, signal);
+}
+export function getGuardScenarios(signal?: AbortSignal): Promise<GuardScenarioList> {
+  return request("/v1/guard/scenarios", "GET", undefined, isGuardScenarioList, signal);
+}
 export function saveDownload(download: Download): void {
   const url = URL.createObjectURL(download.blob);
   const anchor = document.createElement("a");

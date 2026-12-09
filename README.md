@@ -14,6 +14,8 @@ You can use the core workflow without an API key, a cloud account, or a paid ser
 - [The complete pipeline](#the-complete-pipeline-step-by-step)
 - [Python capture and log import](#capture-your-python-application)
 - [Evaluation and test modes](#three-levels-of-evaluation)
+- [Kill-Switch and MCP Gate simulator](#kill-switch-and-mcp-gate-simulator)
+- [Public demo, Docker, Render, and Quick Tunnel](#public-demo-docker-render-and-quick-tunnel)
 - [Privacy, maintenance, and troubleshooting](#privacy-and-security)
 - [Developer API and verification](#developer-reference)
 
@@ -387,6 +389,107 @@ The preserved example defaults are **not verified working free-tier choices**. C
 
 Ollama is optional and must already be running with an installed model. `TRACEGUARD_OLLAMA_MODEL` is blank by default; TraceGuard never downloads a model. `doctor` stays offline; `doctor --ping` explicitly performs bounded synthetic provider probes. Live credentialed inference and account eligibility have not been validated by the offline test suite.
 
+## Kill-Switch and MCP Gate simulator
+
+TraceGuard includes a **Kill-Switch & MCP Gate** workspace alongside **Trace Reviewer**. It is a deterministic **policy decision simulator**, not a live MCP server, SQL engine, PLC controller, payment processor, or enterprise safety interlock. `approved_by_human` is a synthetic request boolean, not verified human authentication.
+
+### Kill switches, groups, and ordered rules
+
+Evaluations follow strict precedence in a single-process `GuardEngine` (`enabled=true` means **HALT**):
+
+1. **Global kill switch** (`scope: "global"`, target `*`): halts all tool calls with HTTP `409` (`HALT_KILL_SWITCH`).
+2. **Group kill switch** (`scope: "group"`): halts matching `finance-agents`, `ot-scada-agents`, or `support-agents` with HTTP `409`.
+3. **Four deterministic policies** (HTTP `403` `BLOCK_POLICY` when enabled):
+   - `block_pii_bulk_export`: blocks `export_pii_csv`, or sensitive keys (`ssn`, `pan`, `aadhaar`, `credit_card`, `phone`, `email`) when `bulk`, `external`, or `export` is `true`.
+   - `enforce_plc_safety_bounds`: requires finite numeric `setpoint_c` for `modify_plc_setpoint`; blocks `<20` or `>120` °C or `override_interlock=true`.
+   - `block_sql_and_prompt_injection`: bounded case-insensitive pattern checks (`UNION SELECT`, `DROP TABLE`, `--`, `OR 1=1`, `ignore previous instructions`, `bypass policy`, `system override`).
+   - `block_unauthorized_destructive_ops`: blocks `delete_records`, `drop_table`, `truncate_table`, SQL mutation keywords, or `wire_transfer` with `amount_usd > 10000` unless `approved_by_human=true`.
+
+Six synthetic scenario chips populate the editable JSON payload in the simulator. Clicking **Execute MCP Tool Call** sends `POST /api/v1/guard/evaluate` and returns the committed receipt:
+
+```json
+// 200 OK (ALLOW)
+{
+  "decision": "ALLOW",
+  "http_status": 200,
+  "rule_id": "allow",
+  "reason": "Allowed by policy engine",
+  "decision_latency_ms": 0.014,
+  "total_latency_ms": 0.842,
+  "trace_id": "mcp_policy_gate:...",
+  "audit_seq": 4,
+  "entry_hash": "...",
+  "prev_hash": "...",
+  "simulated": true,
+  "simulated_result": { "status": "simulated_ok" }
+}
+```
+
+Policy blocks return HTTP `403` (`"decision": "BLOCK_POLICY"`, `"simulated_result": null`), and active kill switches return HTTP `409` (`"decision": "HALT_KILL_SWITCH"`, `"simulated_result": null`). Pre-evaluation rejections (invalid JSON, 256 KiB body cap, `429` rate limits, `503` capacity/storage errors) return `ErrorResponse` without creating a trace or audit row.
+
+### Hash-chained audit ledger, timings, and waterfall jump
+
+- **SHA-256 chain & limits:** Each admitted evaluation atomically writes a scrubbed `mcp_policy_gate` trace and a `guard_audit_log` row with `payload_sha256` and `entry_hash` (`seq|prev_hash|timestamp|trace_id|agent_group|tool_name|decision|http_status|rule_id|payload_sha256`). **Verify Hash Chain** (`GET /api/v1/guard/audit/verify`) scans the full chain in ascending `seq` and checks for orphan gate traces. This proves **internal consistency of the retained chain**, not tamper-proof security against an attacker with direct filesystem/DB write access; SQLite `WAL`/`NORMAL` does not guarantee survival of the latest commits across sudden power loss.
+- **Three timing measurements:** `decision_latency_ms` measures in-memory checks (reference target p95 `<5 ms`); `total_latency_ms` includes lock wait, scrubbing, hashing, and SQLite commit (reference target p95 `<50 ms`); browser round-trip latency adds network time and carries no hosted SLA.
+- **Waterfall integration:** **Inspect Trace** switches to **Trace Reviewer**, clears incompatible filters/pagination, honors the `Save/Discard/Cancel` unsaved-review dialog, selects `policy_gate` (plus `execute_tool` on `ALLOW`), and displays joined `BLOCKED 403` / `HALTED 409` badges. All reviewer shortcuts (including `Cmd/Ctrl+Enter`) are disabled while the Gate workspace is active.
+
+## Public demo, Docker, Render, and Quick Tunnel
+
+Local private mode remains the default (`127.0.0.1:8765`, `TRACEGUARD_PUBLIC_DEMO=false`). Public demo mode (`TRACEGUARD_PUBLIC_DEMO=true`) is an **unauthenticated shared synthetic sandbox**: visitors can toggle demo controls and reviews, `/api/ingest` is denied (`403`), live judging is denied (`403 public_demo_judge_disabled`), HTTP exports remain download-only, mutations are rate-limited (`60/min/IP`), and the public ledger is capped at `2,000` entries (`503 demo_capacity_reached`). Startup on a pristine demo DB atomically seeds **18 traces and 3 audit entries** (`15` catalog + `3` ALLOW/BLOCK/HALT evaluations).
+
+### One-click Render Free Blueprint
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/rishav-raj-genx/TraceGuard)
+
+- [render.yaml](render.yaml) defines one `type: web`, `runtime: docker`, `plan: free` service (`healthCheckPath: /healthz`, `autoDeployTrigger: "off"`), `TRACEGUARD_PUBLIC_DEMO=true`, `TRACEGUARD_DB_PATH=/tmp/traceguard.db`, `TRACEGUARD_UI_DIST=/app/ui/dist`, `TRACEGUARD_HOST=0.0.0.0`, `WEB_CONCURRENCY=1`, and both judge opt-ins `false`.
+- Render injects `PORT` and `RENDER_EXTERNAL_URL` automatically; TraceGuard validates `RENDER_EXTERNAL_URL` as an exact HTTPS origin unless `TRACEGUARD_ALLOWED_ORIGINS` is explicitly set.
+- **Render Free limits (checked 2026-12-09):** Render Free services spin down after 15 minutes of inactivity (30–50 s cold starts), lose `/tmp/traceguard.db` on restart/redeploy/spin-down (recreating the `18/3` demo on next boot), and share 750 free instance hours/month plus workspace bandwidth/build limits. Excess usage can bill if payment is enabled.
+
+### Non-root Docker build & portable container targets
+
+[Dockerfile](Dockerfile) builds the UI with `node:24-alpine`, Corepack (`pnpm@11.24.0`), and `pnpm install --frozen-lockfile`, then runs on `python:3.12-slim` with pinned `uv 0.12.4` (`uv sync --frozen --no-dev --no-editable`), `/app/ui/dist`, `/tmp/traceguard.db`, non-root `appuser`, and `--workers 1 --no-proxy-headers`. [.dockerignore](.dockerignore) excludes `.env*`, `.venv`, `node_modules`, host `ui/dist`, DBs, and `tests`.
+
+```sh
+docker build --tag traceguard:r2-local .
+docker run --rm -p 127.0.0.1:8420:8420 --read-only --tmpfs /tmp:rw,noexec,nosuid traceguard:r2-local
+```
+
+- **Optional portability:** Northflank Sandbox provides constrained free resources with a payment-method requirement. Google Cloud Run (`--max-instances=1` for single-writer SQLite) has a billing-account free allowance with billable overages and is **not** a guaranteed zero-cost deployment path.
+
+### Isolated Quick Tunnel recipe (port 8420)
+
+Never tunnel your private `~/.traceguard/traceguard.db` or use wildcard `*.trycloudflare.com` origins. Start an isolated demo on `127.0.0.1:8420`, start `cloudflared`, copy the printed `https://...trycloudflare.com` URL, set `TRACEGUARD_ALLOWED_ORIGINS` to that exact origin, and restart the app before sharing. Quick Tunnels are temporary dev URLs with no uptime guarantee and a 200 in-flight request limit.
+
+macOS/Linux (Bash/zsh):
+
+```sh
+unset TRACEGUARD_TARGET GEMINI_API_KEY GROQ_API_KEY GOOGLE_API_KEY
+mkdir -p .traceguard-tunnel
+export TRACEGUARD_PUBLIC_DEMO=true
+export TRACEGUARD_ALLOW_LIVE_JUDGE=false
+export TRACEGUARD_ALLOW_REMOTE_JUDGE=false
+export TRACEGUARD_DB_PATH="$PWD/.traceguard-tunnel/demo.db"
+# Step 1: start on 8420, then in another terminal run: cloudflared tunnel --url http://127.0.0.1:8420
+# Step 2: set the exact printed origin and restart:
+export TRACEGUARD_ALLOWED_ORIGINS="https://replace-with-printed-subdomain.trycloudflare.com"
+uv run --no-sync traceguard ui --port 8420 --no-open
+```
+
+Windows PowerShell:
+
+```powershell
+Remove-Item Env:TRACEGUARD_TARGET, Env:GEMINI_API_KEY, Env:GROQ_API_KEY, Env:GOOGLE_API_KEY -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path .traceguard-tunnel | Out-Null
+$env:TRACEGUARD_PUBLIC_DEMO = "true"
+$env:TRACEGUARD_ALLOW_LIVE_JUDGE = "false"
+$env:TRACEGUARD_ALLOW_REMOTE_JUDGE = "false"
+$env:TRACEGUARD_DB_PATH = "$PWD\.traceguard-tunnel\demo.db"
+# Step 1: start on 8420, then in another terminal run: cloudflared tunnel --url http://127.0.0.1:8420
+# Step 2: set the exact printed origin and restart:
+$env:TRACEGUARD_ALLOWED_ORIGINS = "https://replace-with-printed-subdomain.trycloudflare.com"
+uv run --no-sync traceguard ui --port 8420 --no-open
+```
+
 ## Privacy and security
 
 - The default database is `~/.traceguard/traceguard.db`, using the current user's home directory on each OS. Override `TRACEGUARD_DB_PATH` or root `--db` to select a different private location.
@@ -442,13 +545,15 @@ Exit codes: **0** success/warnings/duplicates; **1** operational failure; **2** 
 
 | Method | Route |
 | --- | --- |
-| GET | `/api/health`, `/api/traces`, `/api/traces/{trace_id}`, `/api/calibration` |
-| POST | `/api/ingest`, `/api/traces/{trace_id}/judge`, `/api/export/tests`, `/api/export/dataset` |
+| GET | `/api/health`, `/healthz`, `/api/traces`, `/api/traces/{trace_id}`, `/api/calibration` |
+| GET | `/api/v1/guard/state`, `/api/v1/guard/audit`, `/api/v1/guard/audit/verify`, `/api/v1/guard/scenarios` |
+| POST | `/api/ingest`, `/api/traces/{trace_id}/judge`, `/api/v1/traces/{trace_id}/judge`, `/api/export/tests`, `/api/v1/export-tests`, `/api/export/dataset` |
+| POST | `/api/v1/guard/evaluate`, `/api/v1/guard/kill-switch`, `/api/v1/guard/policies/{rule_id}` |
 | PUT | `/api/traces/{trace_id}/review` — replacement review |
 
-API JSON uses snake_case, UTC RFC3339 timestamps, finite numbers, and rejected unknown fields. Calibration requires an explicit cohort. Exports accept selected trace IDs or `null` for eligible BAD reviews, not an output path or target. Downloads report written/skipped counts. Judge unavailability returns a sanitized 503 with its persisted terminal run.
+API JSON uses snake_case, UTC RFC3339 timestamps, finite numbers, and rejected unknown fields. Calibration requires an explicit cohort. Exports accept selected trace IDs or `null` for eligible BAD reviews, not an output path or target. Downloads report written/skipped counts. Judge unavailability returns a sanitized 503 with its persisted terminal run (or `403 public_demo_judge_disabled` in public demo mode).
 
-SQLite schema version 1 uses WAL, atomic trace/span writes, foreign keys, serialized migrations, and a bounded connection pool. The schema/interfaces are locked in [prompts.md](prompts.md). [STATE.md](STATE.md) records verified commands, counts, source scope, platform evidence, and remaining limitations.
+SQLite schema version 2 uses WAL, atomic trace/span/audit writes, foreign keys, serialized migrations, `guard_controls`, `guard_policies`, `guard_audit_log`, and a bounded connection pool. The schema/interfaces are locked in [prompts.md](prompts.md). [STATE.md](STATE.md) records verified commands, counts, source scope, platform evidence, and remaining limitations.
 
 ### Run verification
 
@@ -469,7 +574,9 @@ On Linux, provision supported browser libraries with `uv run --no-sync python -m
 
 The tests use real SQLite, production browser assets, HTTP servers, exports, and subprocess pytest. Provider transports are mocked. Separate passing/failing synchronous/asynchronous live-hook probes use trusted local stubs; they are not live-provider evidence. Injected secret/PII canaries, XSS, hostile network origins, concurrency, cancellation, unavailable resources, and resource cleanup are checked.
 
-The workflow covers Linux Python 3.11/3.14 and macOS/Windows Python 3.14. It creates a venv, performs the editable dev install, installs the frozen lock, builds the frozen UI, provisions the supported browser, and runs Ruff/full pytest without provider credentials. Standard hosted availability/cost depends on the repository/account; no paid runners are required by the workflow. Actual executed results are recorded in STATE rather than inferred from a configured matrix.
+The workflow covers Linux Python 3.11/3.14 and macOS/Windows Python 3.14 in `evals`, plus a separate `container-smoke` job on `ubuntu-latest` that builds the Dockerfile and runs `tests/test_deployment.py`. It creates a venv, performs the editable dev install, installs the frozen lock, builds the frozen UI, provisions the supported browser, and runs Ruff/full pytest without provider credentials. Standard hosted availability/cost depends on the repository/account; no paid runners are required by the workflow. Actual executed results are recorded in [STATE.md](STATE.md) rather than inferred from a configured matrix (and `container-smoke` is configured in CI, not yet run on GitHub Actions or on hosts without Docker).
+
+On the same Apple M2 reference machine, the Release 2 `guard-performance.json` benchmark (`100` warmup, `1,000` serial + `500` 8-thread evaluations, `1,600` total entries, `valid_chain: true`, `errors: 0`) met both reference targets (`target_met: true`): serial decision p95 `0.513 ms` (<5 ms) / total p95 `7.715 ms` (<50 ms), and 8-thread decision p95 `0.522 ms` (<5 ms) / total p95 `41.928 ms` (<50 ms).
 
 The [verified cross-platform run](https://github.com/rishav-raj-genx/TraceGuard/actions/runs/47836524051) passed on all four jobs for source revision `0e78f4c`:
 

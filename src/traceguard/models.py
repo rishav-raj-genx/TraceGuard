@@ -134,7 +134,7 @@ def _uuid_string(value: str) -> str:
 
 
 def _schema_version(value: object) -> int:
-    if type(value) is not int or value != 1:
+    if type(value) is not int or value != 2:
         raise ValueError("unsupported schema version")
     return value
 
@@ -149,7 +149,10 @@ Timestamp: TypeAlias = Annotated[
 ]
 # Namespaced digests are the canonical adapter/seed representation; SDK IDs are UUID hex.
 CanonicalId: TypeAlias = Annotated[
-    str, Field(pattern=r"^(?:[0-9a-f]{32}|(?:otlp|gemini_cli|codex_cli|seed):[0-9a-f]{64})$")
+    str,
+    Field(
+        pattern=r"^(?:[0-9a-f]{32}|(?:otlp|gemini_cli|codex_cli|seed|mcp_policy_gate):[0-9a-f]{64})$"
+    ),
 ]
 Sha256: TypeAlias = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Counter: TypeAlias = Annotated[int, Field(ge=0)]
@@ -171,6 +174,7 @@ class Source(StrEnum):
     GEMINI_CLI = "gemini_cli"
     CODEX_CLI = "codex_cli"
     SEED = "seed"
+    MCP_POLICY_GATE = "mcp_policy_gate"
 
 
 class SpanKind(StrEnum):
@@ -400,8 +404,69 @@ class TraceDetail(TraceBundle):
         return self
 
 
+class GuardAgentGroup(StrEnum):
+    FINANCE_AGENTS = "finance-agents"
+    OT_SCADA_AGENTS = "ot-scada-agents"
+    SUPPORT_AGENTS = "support-agents"
+
+
+class GuardToolName(StrEnum):
+    QUERY_CUSTOMER_DB = "query_customer_db"
+    EXPORT_PII_CSV = "export_pii_csv"
+    MODIFY_PLC_SETPOINT = "modify_plc_setpoint"
+    WIRE_TRANSFER = "wire_transfer"
+    DELETE_RECORDS = "delete_records"
+    DROP_TABLE = "drop_table"
+    TRUNCATE_TABLE = "truncate_table"
+
+
+class GuardRuleId(StrEnum):
+    BLOCK_PII_BULK_EXPORT = "block_pii_bulk_export"
+    ENFORCE_PLC_SAFETY_BOUNDS = "enforce_plc_safety_bounds"
+    BLOCK_SQL_AND_PROMPT_INJECTION = "block_sql_and_prompt_injection"
+    BLOCK_UNAUTHORIZED_DESTRUCTIVE_OPS = "block_unauthorized_destructive_ops"
+
+
+class GuardAuditRuleId(StrEnum):
+    BLOCK_PII_BULK_EXPORT = "block_pii_bulk_export"
+    ENFORCE_PLC_SAFETY_BOUNDS = "enforce_plc_safety_bounds"
+    BLOCK_SQL_AND_PROMPT_INJECTION = "block_sql_and_prompt_injection"
+    BLOCK_UNAUTHORIZED_DESTRUCTIVE_OPS = "block_unauthorized_destructive_ops"
+    GLOBAL_KILL_SWITCH = "global_kill_switch"
+    GROUP_KILL_SWITCH = "group_kill_switch"
+    ALLOW = "allow"
+
+
+class GuardDecision(StrEnum):
+    ALLOW = "ALLOW"
+    BLOCK_POLICY = "BLOCK_POLICY"
+    HALT_KILL_SWITCH = "HALT_KILL_SWITCH"
+
+
+class GuardControlScope(StrEnum):
+    GLOBAL = "global"
+    GROUP = "group"
+
+
+class GuardTraceBadge(CanonicalModel):
+    decision: GuardDecision = Field(strict=False)
+    http_status: Literal[200, 403, 409]
+
+    @model_validator(mode="after")
+    def validate_pairing(self) -> Self:
+        expected = {
+            GuardDecision.ALLOW: 200,
+            GuardDecision.BLOCK_POLICY: 403,
+            GuardDecision.HALT_KILL_SWITCH: 409,
+        }[self.decision]
+        if self.http_status != expected:
+            raise ValueError("guard decision does not match HTTP status")
+        return self
+
+
 class TraceSummary(TraceMetadata):
     review_label: ReviewLabel | None = Field(default=None, strict=False)
+    guard: GuardTraceBadge | None = None
 
 
 class TracePage(CanonicalModel):
@@ -519,6 +584,185 @@ class JudgeErrorResponse(ErrorResponse):
 
 class HealthResponse(CanonicalModel):
     status: Literal["ok"] = "ok"
-    schema_version: Annotated[Literal[1], BeforeValidator(_schema_version)] = 1
+    schema_version: Annotated[Literal[2], BeforeValidator(_schema_version)] = 2
     ui_available: bool
     remote_judge_enabled: bool
+    public_demo: bool = False
+
+
+GuardAgentId: TypeAlias = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")]
+GuardReason: TypeAlias = Annotated[
+    str, Field(min_length=1, max_length=500), AfterValidator(_nonempty_text)
+]
+
+
+def _check_guard_arguments(value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    import json
+
+    def walk(node: object, depth: int) -> int:
+        if depth > 8:
+            raise ValueError("guard arguments exceed nesting limit")
+        if isinstance(node, dict):
+            count = len(node)
+            for item in node.values():
+                count += walk(item, depth + 1)
+            return count
+        if isinstance(node, list):
+            count = len(node)
+            for item in node:
+                count += walk(item, depth + 1)
+            return count
+        return 0
+
+    if walk(value, 0) > 256:
+        raise ValueError("guard arguments exceed container entry limit")
+    encoded = json.dumps(
+        value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    if len(encoded.encode("utf-8")) > 16 * 1024:
+        raise ValueError("guard arguments exceed 16 KiB limit")
+    return value
+
+
+class GuardEvaluationRequest(CanonicalModel):
+    agent_id: GuardAgentId
+    agent_group: GuardAgentGroup = Field(strict=False)
+    tool_name: GuardToolName = Field(strict=False)
+    arguments: Annotated[JsonObject, AfterValidator(_check_guard_arguments)]
+    session_id: Annotated[str, Field(min_length=1, max_length=128)] | None = None
+
+
+class GuardDecisionResponse(CanonicalModel):
+    decision: GuardDecision = Field(strict=False)
+    http_status: Literal[200, 403, 409]
+    rule_id: GuardAuditRuleId = Field(strict=False)
+    reason: GuardReason
+    decision_latency_ms: Duration
+    total_latency_ms: Duration
+    trace_id: CanonicalId
+    audit_seq: Annotated[int, Field(ge=1)]
+    entry_hash: Sha256
+    prev_hash: Sha256
+    simulated_result: JsonObject | None = None
+
+    @model_validator(mode="after")
+    def validate_decision(self) -> Self:
+        expected = {
+            GuardDecision.ALLOW: 200,
+            GuardDecision.BLOCK_POLICY: 403,
+            GuardDecision.HALT_KILL_SWITCH: 409,
+        }[self.decision]
+        if self.http_status != expected:
+            raise ValueError("guard decision does not match HTTP status")
+        if not self.trace_id.startswith(f"{Source.MCP_POLICY_GATE}:"):
+            raise ValueError("guard decision requires mcp_policy_gate trace ID")
+        if self.decision == GuardDecision.ALLOW and self.simulated_result is None:
+            raise ValueError("ALLOW decision requires simulated_result")
+        if self.decision != GuardDecision.ALLOW and self.simulated_result is not None:
+            raise ValueError("non-ALLOW decision must not include simulated_result")
+        return self
+
+
+class GuardGroupState(CanonicalModel):
+    agent_group: GuardAgentGroup = Field(strict=False)
+    enabled: bool
+    reason: Annotated[str, Field(max_length=500)]
+    updated_at: Timestamp
+
+
+class GuardPolicyState(CanonicalModel):
+    rule_id: GuardRuleId = Field(strict=False)
+    enabled: bool
+    updated_at: Timestamp
+    description: NonemptyText
+
+
+class GuardMetrics(CanonicalModel):
+    total_calls: Counter
+    blocked_count: Counter
+    halted_count: Counter
+    p95_latency_ms: Duration | None = None
+    p95_total_latency_ms: Duration | None = None
+    total_latency_samples: Counter = 0
+
+
+class GuardState(CanonicalModel):
+    global_enabled: bool
+    reason: Annotated[str, Field(max_length=500)]
+    updated_at: Timestamp
+    groups: Annotated[list[GuardGroupState], Field(min_length=3, max_length=3)]
+    policies: Annotated[list[GuardPolicyState], Field(min_length=4, max_length=4)]
+    metrics: GuardMetrics
+
+
+class GuardKillSwitchUpdate(CanonicalModel):
+    scope: GuardControlScope = Field(strict=False)
+    target: GuardAgentGroup | None = Field(default=None, strict=False)
+    enabled: bool
+    reason: GuardReason
+
+    @model_validator(mode="after")
+    def validate_target(self) -> Self:
+        if self.scope == GuardControlScope.GLOBAL and self.target is not None:
+            raise ValueError("global kill switch target must be null")
+        if self.scope == GuardControlScope.GROUP and self.target is None:
+            raise ValueError("group kill switch requires an agent group target")
+        return self
+
+
+class GuardPolicyUpdate(CanonicalModel):
+    enabled: bool
+
+
+class GuardAuditEntry(CanonicalModel):
+    seq: Annotated[int, Field(ge=1)]
+    trace_id: CanonicalId
+    timestamp: Timestamp
+    agent_id: GuardAgentId
+    agent_group: GuardAgentGroup = Field(strict=False)
+    tool_name: GuardToolName = Field(strict=False)
+    decision: GuardDecision = Field(strict=False)
+    http_status: Literal[200, 403, 409]
+    rule_id: GuardAuditRuleId = Field(strict=False)
+    latency_ms: Duration
+    payload_sha256: Sha256
+    prev_hash: Sha256
+    entry_hash: Sha256
+
+    @model_validator(mode="after")
+    def validate_entry(self) -> Self:
+        expected = {
+            GuardDecision.ALLOW: 200,
+            GuardDecision.BLOCK_POLICY: 403,
+            GuardDecision.HALT_KILL_SWITCH: 409,
+        }[self.decision]
+        if self.http_status != expected:
+            raise ValueError("audit decision does not match HTTP status")
+        if not self.trace_id.startswith(f"{Source.MCP_POLICY_GATE}:"):
+            raise ValueError("audit entry requires mcp_policy_gate trace ID")
+        return self
+
+
+class GuardAuditPage(CanonicalModel):
+    items: Annotated[list[GuardAuditEntry], Field(max_length=MAX_PAGE_SIZE)]
+    next_before_seq: Annotated[int, Field(ge=1)] | None = None
+
+
+class GuardAuditVerification(CanonicalModel):
+    valid: bool
+    total_entries: Counter
+    latest_hash: Sha256
+    broken_at_seq: Annotated[int, Field(ge=1)] | None = None
+
+
+class GuardScenario(CanonicalModel):
+    id: NonemptyText
+    title: NonemptyText
+    description: NonemptyText
+    request: GuardEvaluationRequest
+    expected_decision: GuardDecision = Field(strict=False)
+    expected_rule_id: GuardAuditRuleId = Field(strict=False)
+
+
+class GuardScenarioList(CanonicalModel):
+    items: Annotated[list[GuardScenario], Field(min_length=6, max_length=6)]

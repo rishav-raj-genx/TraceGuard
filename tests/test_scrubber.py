@@ -738,3 +738,43 @@ def test_broken_or_oversized_model_metadata_is_unsupported(
     value = Model(message="private-model-canary")
     monkeypatch.setattr(Model, "__pydantic_fields__", metadata)
     assert assert_safe(value) == "[UNSUPPORTED]"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("SSN 123-45-6789 end", "SSN [REDACTED] end"),
+        ("PAN ABCDE1234F end", "PAN [REDACTED] end"),
+        ("Aadhaar 2345 6789 0123 end", "Aadhaar [REDACTED] end"),
+        ("Aadhaar 2345-6789-0123 end", "Aadhaar [REDACTED] end"),
+        ("Card 4111-1111-1111-1111 end", "Card [REDACTED] end"),
+        ("Card 3782 822463 10005 end", "Card [REDACTED] end"),
+    ],
+)
+def test_ssn_pan_aadhaar_and_card_text_forms_are_redacted(text: str, expected: str) -> None:
+    assert assert_safe(text) == expected
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["ssn", "SSN", "pan", "pan_number", "aadhaar", "aadhaar_number", "credit_card", "card_number"],
+)
+def test_exact_pii_keys_redact_values(key: str) -> None:
+    assert assert_safe({key: "secret-canary"}) == {key: "[REDACTED]"}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("company", "Acme Corp"),
+        ("company_name", "Harbor Books"),
+        ("panel", "left"),
+        ("span_id", "2" * 32),
+        ("input_tokens", 123),
+        ("output_tokens", 456),
+        ("date", "2026-12-06"),
+        ("uuid", "12345678-2345-6789-0123-123456789012"),
+    ],
+)
+def test_company_telemetry_dates_and_uuids_are_not_false_positives(key: str, value: object) -> None:
+    assert assert_safe({key: value}) == {key: value}

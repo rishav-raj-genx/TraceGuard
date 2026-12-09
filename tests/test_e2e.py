@@ -230,9 +230,10 @@ def live_server(
                     assert health.status_code != 403, "Ephemeral app origin must be allowed"
                     if health.status_code == 200 and health.json() == {
                         "status": "ok",
-                        "schema_version": 1,
+                        "schema_version": 2,
                         "ui_available": True,
                         "remote_judge_enabled": settings.allow_remote_judge,
+                        "public_demo": settings.public_demo,
                     }:
                         break
                 except httpx.TransportError:
@@ -1073,7 +1074,7 @@ def test_resizing_preserves_selection_and_clears_span_for_new_trace(
     page.get_by_role("tab", name="Waterfall", exact=True).click()
     expect(row).to_have_attribute("aria-pressed", "true")
     page.set_viewport_size({"width": 1440, "height": 1000})
-    expect(page.get_by_role("tablist")).to_have_count(0)
+    expect(page.get_by_role("tablist", name="Reviewer panes")).to_have_count(0)
     expect(page.get_by_role("region", name="Traces", exact=True)).to_be_visible()
     page.get_by_label("Source", exact=True).select_option("seed")
     expect(page.get_by_role("region", name="Selected span", exact=True)).to_contain_text(

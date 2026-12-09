@@ -23,6 +23,24 @@ _MAX_OUTPUT_NODES: Final = 10_000
 _MAX_INTEGER_BITS: Final = 4_096
 _MAX_REDACTION_PASSES: Final = 4
 _TELEMETRY_KEYS: Final = frozenset({"inputtokens", "outputtokens", "totaltokens", "tokencount"})
+_EXACT_SENSITIVE_KEYS: Final = frozenset({
+    "ssn",
+    "socialsecurity",
+    "socialsecuritynumber",
+    "pan",
+    "pancard",
+    "pannumber",
+    "aadhaar",
+    "aadhaarnumber",
+    "uidai",
+    "cardnumber",
+    "creditcard",
+    "creditcardnumber",
+    "debitcard",
+    "debitcardnumber",
+    "cvv",
+    "cvc",
+})
 _SENSITIVE_KEYS: Final = (
     "password",
     "passwd",
@@ -67,6 +85,12 @@ _STRUCTURE: Final = re.compile(
     r"(?:[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})?)?"
 )
+_SSN: Final = re.compile(r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b")
+_PAN: Final = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
+_CARD: Final = re.compile(
+    r"(?<![\w.+-])(?:(?:[0-9]{4}[ -]?){3}[0-9]{4}|[0-9]{4}[ -]?[0-9]{6}[ -]?[0-9]{5})(?![\w.+-])"
+)
+_AADHAAR: Final = re.compile(r"(?<![\w.+-])[2-9][0-9]{3}(?:[ -]?[0-9]{4}){2}(?![\w.+-])")
 _PHONE: Final = re.compile(
     r"(?<![\w.+-])"
     r"(?:\+?[0-9][0-9 ()\t.-]{5,30}[0-9]"
@@ -78,7 +102,11 @@ _MOBILE: Final = re.compile(r"(?<![\w.+-])[6-9](?:[ \t.-]?[0-9]){9}(?![\w.+-])")
 
 def _sensitive_key(key: str) -> bool:
     normalized = _KEY_SEPARATORS.sub("", key.casefold())
-    return normalized not in _TELEMETRY_KEYS and any(part in normalized for part in _SENSITIVE_KEYS)
+    if normalized in _TELEMETRY_KEYS:
+        return False
+    return normalized in _EXACT_SENSITIVE_KEYS or any(
+        part in normalized for part in _SENSITIVE_KEYS
+    )
 
 
 def _redact_assignments(text: str) -> str:
@@ -116,14 +144,22 @@ def _redact_phone(match: re.Match[str]) -> str:
     return _REDACTED
 
 
+def _redact_structured_segment(segment: str) -> str:
+    segment = _SSN.sub(_REDACTED, segment)
+    segment = _PAN.sub(_REDACTED, segment)
+    segment = _CARD.sub(_REDACTED, segment)
+    segment = _AADHAAR.sub(_REDACTED, segment)
+    return _PHONE.sub(_redact_phone, segment)
+
+
 def _redact_phones(text: str) -> str:
     parts: list[str] = []
     end = 0
-    # Protect complete dates/UUIDs before a greedy phone match can consume their prefix.
+    # Protect complete dates/UUIDs before PII/phone matches can consume their prefix.
     for match in _STRUCTURE.finditer(text):
-        parts.extend((_PHONE.sub(_redact_phone, text[end : match.start()]), match.group()))
+        parts.extend((_redact_structured_segment(text[end : match.start()]), match.group()))
         end = match.end()
-    parts.append(_PHONE.sub(_redact_phone, text[end:]))
+    parts.append(_redact_structured_segment(text[end:]))
     return "".join(parts)
 
 

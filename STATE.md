@@ -1,56 +1,28 @@
 # TraceGuard state
 
 ## Delivery status
-- 2026-12-07: P6-A through P6-F PASS; GO for verified private local delivery. No performance exception, threshold change, omitted controls, new dependency or live provider calls.
-- Three post-fix 30-cold/30-warm reference runs pass <50 ms p95 in both groups; actual Linux/macOS/Windows jobs pass for code revision 0e78f4c. Core implementation complete.
-- User requested completion, a professional plain-language README with flowcharts, and free private deployment on their computer; prior commit/push authorization persists. No public deployment.
+- **Release 1 (Phases 0–6):** COMPLETE (`0e78f4c`, 4-OS hosted CI run 47836524051 PASS; `6d3a62b` docs).
+- **Phase 7 (Kill-Switch Engine, Policies & Audit Storage):** COMPLETE (`P7-A–P7-F`, `R2-01/02/03/06` PASS).
+- **Phase 8 (Guard REST API, Public Demo Hardening, Rate Limiting & Atomic Bootstrap):** COMPLETE (`P8-A–P8-F`, `R2-04/05/07/08` PASS).
+- **Phase 9 (Dual-Workspace UI, Gate Simulator & Audit Ledger):** COMPLETE (`P9-A–P9-F`, `R2-09` PASS).
+- **Phase 10 (Container, Render Blueprint, CI & Portfolio README):** COMPLETE locally for static/API/UI/doc gates (`P10-B/D/E/F` PASS); **`P10-A/C` live container runtime (`R2-10` container execution) BLOCKED / NO-GO on this host** (`docker` CLI/daemon unavailable).
 
-## Completed scope and contracts
-- Current changes: src/traceguard/server.py; ui/src/styles.css; tests/{test_e2e.py,test_server_cli.py}; README.md, prompts.md instrumentation clarification, STATE.md.
-- Server resolves each asset once and reuses stat metadata; existing strict symlink/root isolation remains. New regression covers safe internal symlink GET/HEAD/range; all hostile/static/rebuild-race cases pass.
-- Tailwind excludes unused filter/transform matches from code/text: 21 -> 3 registered properties, CSS 17233 -> 15545 bytes; no used classes, inline transforms, controls, fonts or layout removed.
-- Timing uses native exact-origin subresource blocking plus a Document-only Fetch gate. Negative host/scheme/port fetch/navigation probes pass; app navigation/API remain usable. Main-frame blocking is not assumed from the native subresource policy.
-- C0 readiness/clock/15 seeds/30 cold+30 warm/cache rules/<50 target unchanged. prompts.md explicitly documents measurement overhead correction; ordinary functional/fault tests retain interception.
-- Earlier Phase 6 files remain .github/workflows/traceguard-evals.yml, .env.example comments, .gitignore private output and tests/{test_evals.py,test_scrubber.py,test_storage.py}; no new modules/services/dependencies.
-- Locked SQLite schema 1, C3 snake_case models, C7 routes/errors, C8 commands/keyboard behavior and provider model defaults unchanged.
+## Completed Release 2 files & contracts
+- **Phase 7:** `src/traceguard/{models.py,storage.py,kill_switch.py,scrubber.py}`, `tests/{test_kill_switch.py,test_storage.py,test_scrubber.py}`. Schema 2 (`user_version=2`, WAL, `foreign_keys=ON`), `mcp_policy_gate`, joined `TraceSummary.guard`, single-owner `GuardEngine`, SHA-256 `payload_sha256`/`entry_hash` (`seq|prev_hash|...`), `perf_counter()` decision (<5 ms) vs commit-inclusive total (<50 ms) latencies.
+- **Phase 8:** `src/traceguard/{config.py,server.py,cli.py,seed.py}`, `.env.example`, `ui/src/types.ts`, `tests/{test_guard_api.py,test_server_cli.py}`. `/api/v1/guard/*`, `/healthz`, `/api/v1/traces/{trace_id}/judge`, `/api/v1/export-tests`; `TRACEGUARD_PUBLIC_DEMO`, `TRACEGUARD_ALLOW_LIVE_JUDGE`, `TRACEGUARD_ALLOWED_ORIGINS`, `HOST`/`PORT`, `RENDER_EXTERNAL_URL`, `TRACEGUARD_TRUSTED_PROXY_IPS`; 256 KiB cap, 60/min & 6/min rate limits, 2000-entry public cap, atomic `18/3` startup.
+- **Phase 9:** `ui/src/{api.ts,App.tsx,styles.css}`, `ui/src/components/{GuardWorkspace.tsx,GuardControls.tsx,GuardSimulator.tsx,GuardAuditLedger.tsx,guard.css,TraceList.tsx}`, `tests/{test_guard_e2e.py,test_e2e.py}`. Typed 200/403/409 receipts, lazy `GuardWorkspace` chunk (`28.52 kB` JS + `0.92 kB` CSS), isolated shortcuts, 5s visibility-aware polling, `Inspect Trace` jump with `Save/Discard/Cancel`.
+- **Phase 10:** `Dockerfile` (`node:24-alpine` Corepack/`pnpm@11.24.0` + `python:3.12-slim`/`uv:0.12.4`, non-root `appuser`, `/app/ui/dist`, `/tmp/traceguard.db`, `--workers 1 --no-proxy-headers`), `.dockerignore`, `render.yaml` (`plan: free`, `runtime: docker`, `/healthz`, `autoDeployTrigger: "off"`), `.github/workflows/traceguard-evals.yml` (`evals` 4-OS matrix + `container-smoke` `ubuntu-latest`), `README.md`, `.env.example`, `tests/{test_deployment.py,test_server_cli.py}`.
 
-## Verified local commands and counts
-- Test commands removed TRACEGUARD_TARGET/GEMINI_API_KEY/GROQ_API_KEY/GOOGLE_API_KEY; UV_CACHE_DIR=/tmp/traceguard-uv-cache.
-- uv sync --frozen --extra dev; pnpm --dir ui install --frozen-lockfile -> exit 0.
-- pnpm --dir ui typecheck; pnpm --dir ui build; uv run --no-sync ruff check src tests; git diff --check -> exit 0.
-- uv run --no-sync pytest -v tests/ --basetemp=/tmp/traceguard-completion-full -> 1502 passed, 0 failed/skipped in 61.44s; one existing fork/thread DeprecationWarning, unsuppressed.
-- Counts: generated 3; adapters 102; collector 79; E2E/client 72; evals 247; scrubber 281; server/CLI 569; storage 149.
-- Static/workflow focused regressions: 47 passed; README private setup + safe symlink + workflow focused check: 3 passed. New README test executes Bash/zsh locally and available PowerShell variants on Windows CI without exposing synthetic key values.
-- uv run --no-sync python -c "import pathlib,yaml; yaml.safe_load(pathlib.Path('.github/workflows/traceguard-evals.yml').read_text())" -> exit 0; matrix/env/action/command-order contract test passes.
+## Final Release 2 verification & reference evidence
+- Host: `macOS 26.6.2 arm64` (Apple M2), Python `3.12.13`, SQLite `3.53.1`, Node `24.19.0`, pnpm `11.24.0`, Chromium `159.0.8154.6`; provider keys/`TRACEGUARD_TARGET` unset.
+- `uv run --no-sync ruff check src tests` -> exit `0`
+- `pnpm --dir ui typecheck` -> exit `0`
+- `pnpm --dir ui build` -> exit `0` (2218 modules, `222ms`)
+- `git diff --check` -> exit `0`
+- `uv run --no-sync pytest -v tests/ --basetemp=/tmp/traceguard-p10-5-final2` -> exit `0`, **1566 passed, 0 failed, 1 skipped** (`test_container_smoke_e2e`: `Docker CLI unavailable`), 2 fork warnings in `87.32s`.
+- Reviewer `performance.json` (`/tmp/traceguard-p10-5-final2/test_phase5_navigation_benchma0/performance.json`): `target_met=true`, cold `presented_reviewer_ready_ms` p50/p95 `44.36/46.06 ms`, warm `19.49/25.97 ms` (0 console/page/HTTP/external errors).
+- Guard `guard-performance.json` (`/tmp/traceguard-p10-5-final2/test_guard_latency_benchmark0/guard-performance.json`): `target_met=true`, `total_entries=1600`, `valid_chain=true`, `errors=0`; serial decision `0.012/0.503/0.555 ms`, total `0.817/7.530/14.727 ms`; 8-thread decision `0.017/0.516/0.558 ms`, total `25.060/34.980/41.619 ms`.
 
-## Complete pipeline, privacy and browser proof
-- Real WAL DB: nested sync/async SDK + all three adapters ingested twice + API -> 24 traces, 56 spans, 24 reviews, 20 transport-mocked judgments. Restart retains saved rows, calibration and byte-identical exports.
-- Golden TP=8/FN=2/TN=9/FP=1, N=20; recall .8, specificity .9, precision 8/9, accuracy .85, F1 16/19, kappa .7; excluded 4 and small-sample warning.
-- Export subprocesses: fixture 10 pass; passing sync/async trusted hooks 10 pass each; failing sync/async hooks 10 fail each as required. Original BAD evidence fails the guardrails; no fixture fallback.
-- Canary bytes absent from DB/WAL/responses/judge transports/exports/logs. Production CSP keeps XSS inert; real HTTP covers Host/Origin/CORS, 2 MiB fixed/chunked limits, paths/symlinks/API collisions, unavailable DB/provider/UI, concurrency and cancellation.
-- All tracked SQLite handles close; owned server threads/sockets/processes terminate. Durable review, downloads, unsaved-work protection, exact editable/IME shortcuts and desktop/phone panes pass.
-- Pipeline browser: 20 app requests across restart, zero external/console/page/HTTP errors; one expected obsolete calibration abort. Deliberate fault tests check their expected errors separately.
-- Current pipeline/security reports and full log: /tmp/traceguard-completion-full/test_phase6_complete_pipeline_0/phase6-proof.json; test_phase6_real_http_security0/security-proof.json; /tmp/traceguard-completion-full.log.
-
-## README and private manual deployment
-- README covers nontechnical glossary, five accessible Mermaid flowcharts, complete numbered pipeline, locked uv/pnpm setup, both shell conventions, all seven commands, SDK/adapters, both test modes, L1-L3 metrics, privacy, backup/update/troubleshooting and developer API.
-- Actual isolated walkthrough: seed -> doctor -> owned CLI UI -> browser save/reload -> export -> 3 passing fixture tests -> 3 JSONL rows; SDK example -> 2 traces/10 tokens each. No normal DB/export overwritten; CLI process ownership checked and reaped.
-- Walkthrough artifact: /tmp/traceguard-completion-walkthrough-final/proof.json; browser zero external/console/page/HTTP errors, owned CLI listener closed and process reaped. Bash/zsh blocks preserve .env and disable providers/hooks. PowerShell recipe verified by the actual Windows CI test, including existing .env preservation and disabled providers/hooks.
-- Five diagrams parsed/rendered with isolated Mermaid 11.12.0 tooling; no project dependency added. Render evidence /tmp/traceguard-completion-diagrams/proof.json. Installer URLs/scripts inspected, not executed on a fresh machine.
-
-## Performance evidence
-- Reference: Apple M2 8 cores/16 GiB, macOS 26.6.2 arm64, Python 3.12.13/SQLite 3.53.1, Node 24.19.0/pnpm 11.24.0, Chromium 159.0.8154.6/Playwright 1.65.3; headless 1440x1000, no throttling.
-- 30 fresh empty-HTTP-cache contexts + 30 warm navigations after one prime; shared browser/server/OS file cache; nearest-rank p95 sample 29/30. Native FCP follows committed list/detail/review/health/keyboard controls; no timing offset.
-- Identical-bundle/policy pre-fix baseline: cold p50/p95 46.49/53.87 ms, warm 18.90/22.60. Post-fix p95 cold/warm: 46.83/22.45, full-suite 45.64/22.01, separate confirmation 44.53/31.56 ms; all six gates PASS.
-- Full-suite p50/p95 cold 41.53/45.64, warm 18.04/22.01; HTML responseEnd 3.25/3.50 and 3.20/3.40; JS 5.45/6.40 and 0/0; CSS 5.20/5.70 and 0/0. Cold cache hits 0/90, warm 90/90; 244 observed requests, 61 document pauses, zero external/console/page/HTTP errors.
-- Raw data: /tmp/traceguard-completion-{static-fast,full,confirm}/test_phase5_navigation_benchma0/performance.json. Explicit JSON assertions verified each target_met and empty browser-error lists.
-- Earlier pauses-on-every-request failures retained in /tmp/traceguard-p62-{verified,final}/ and completion-baseline; corrected-policy pre-fix miss retained in completion-css. Precompression, font and render-blocking experiments missed and were reverted; no blind retry or accepted waiver.
-- Results describe this machine/workload, not universal latency. CI evaluates functionality/security across other hosts; the <50 ms acceptance belongs to this named reference machine.
-
-## Hosted verification and limits
-- Verified source 0e78f4cc67811ca07db8460968088d34c9f7d430: all four hosted jobs passed, https://github.com/rishav-raj-genx/TraceGuard/actions/runs/47836524051. Logs: /tmp/traceguard-completion-ci-{linux311,linux314,macos,windows}.log.
-- Linux Python 3.11: 1502 passed in 86.40s; Linux 3.14: 1502 passed in 118.30s; macOS 3.14: 1502 passed/one fork warning in 166.47s; Windows 3.14: 1497 passed/5 skipped in 130.55s. Zero failures.
-- Windows skips: 3 foreign-drive cases for POSIX, POSIX permission and fork; native paths, all browser tests, source install and actual PowerShell setup test passed. No three-OS claim from configuration alone.
-- Workflow unchanged: Linux Python 3.11/3.14, macOS/Windows 3.14; read-only contents, bounded timeout/concurrency, verified action SHAs, editable dev install plus frozen sync, frozen UI build, supported Chromium provisioning, Ruff/full pytest; no keys/paid runners.
-- Optional live providers unverified: disabled gemini-2.5-flash is deprecated/auto-routed and llama-3.3-70b-versatile retired for free/developer usage; official sources rechecked 2026-12-07. No free-tier/account guarantee, automatic model replacement/download, public hosting or wheel-contained UI claim.
-- Next action: implementation complete. Hand off the README free private deployment steps. Remaining limits: optional live providers, machine-specific latency and unexecuted fresh-machine installers. No Phase 7.
+## Limitations & external verification status
+- **Not executed (external/host blockers):** live `docker build` / `test_container_smoke_e2e` (`docker not found` locally), GitHub Actions `evals` + `container-smoke` CI on Release 2 edits (configured only; not pushed), live Render deployment, and live `cloudflared` Quick Tunnel reachability.
+- **Next action:** Review changes, commit/push when ready to trigger CI (including `ubuntu-latest` `container-smoke`), or run `docker build --tag traceguard:r2-local . && uv run --no-sync pytest -v tests/test_deployment.py -k container` on a Docker-enabled host before any explicit public deployment.

@@ -6,10 +6,13 @@ import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from traceguard.kill_switch import GuardEngine, list_guard_scenarios
 from traceguard.models import (
+    GuardAgentGroup,
     IngestResult,
     JsonValue,
     ReviewInput,
+    Source,
     Span,
     SpanKind,
     Trace,
@@ -556,14 +559,8 @@ def _bundle(demo: _Demo, index: int) -> TraceBundle:
     )
 
 
-def seed_demo(storage: Storage) -> IngestResult:
-    """Seed fifteen demos; duplicates preserve existing content and human decisions.
-
-    Each bundle commits independently. Storage failures propagate with earlier
-    commits preserved. A review interrupted after its bundle commit is left for
-    the user; subsequent runs report its absence while preserving that record.
-    """
-    demos = tuple(
+def _demo_bundles() -> tuple[tuple[TraceBundle, ReviewInput | None], ...]:
+    return tuple(
         (
             _bundle(demo, index),
             ReviewInput.model_validate(scrub(demo.review.model_dump()))
@@ -572,6 +569,21 @@ def seed_demo(storage: Storage) -> IngestResult:
         )
         for index, demo in enumerate(_catalog())
     )
+
+
+def _guard_identity(kind: str, slug: str) -> str:
+    digest = hashlib.sha256(f"{_NAMESPACE}:guard:{kind}:{slug}".encode()).hexdigest()
+    return f"{Source.MCP_POLICY_GATE}:{digest}"
+
+
+def seed_demo(storage: Storage) -> IngestResult:
+    """Seed fifteen demos; duplicates preserve existing content and human decisions.
+
+    Each bundle commits independently. Storage failures propagate with earlier
+    commits preserved. A review interrupted after its bundle commit is left for
+    the user; subsequent runs report its absence while preserving that record.
+    """
+    demos = _demo_bundles()
     inserted = 0
     duplicates = 0
     warnings: list[str] = []
@@ -589,3 +601,39 @@ def seed_demo(storage: Storage) -> IngestResult:
                         "Existing demo review is absent; existing records were preserved."
                     )
     return IngestResult(inserted=inserted, duplicates=duplicates, warnings=warnings)
+
+
+def seed_public_demo(storage: Storage, engine: GuardEngine) -> bool:
+    """Atomically seed 15 demos + 3 deterministic guard traces on a pristine v2 DB."""
+    demos = _demo_bundles()
+    scenarios = {item.id: item for item in list_guard_scenarios().items}
+    specs: tuple[dict[str, object], ...] = (
+        {
+            "request": scenarios["safe_customer_query"].request,
+            "timestamp_dt": _BASE + timedelta(minutes=30),
+            "trace_id": _guard_identity("trace", "allow"),
+            "root_span_id": _guard_identity("span", "allow-root"),
+            "child_span_id": _guard_identity("span", "allow-child"),
+            "latency_ms": 0.42,
+            "temp_halt_group": None,
+        },
+        {
+            "request": scenarios["pii_bulk_export"].request,
+            "timestamp_dt": _BASE + timedelta(minutes=31),
+            "trace_id": _guard_identity("trace", "block"),
+            "root_span_id": _guard_identity("span", "block-root"),
+            "child_span_id": None,
+            "latency_ms": 0.35,
+            "temp_halt_group": None,
+        },
+        {
+            "request": scenarios["safe_customer_query"].request,
+            "timestamp_dt": _BASE + timedelta(minutes=32),
+            "trace_id": _guard_identity("trace", "halt"),
+            "root_span_id": _guard_identity("span", "halt-root"),
+            "child_span_id": None,
+            "latency_ms": 0.18,
+            "temp_halt_group": GuardAgentGroup.SUPPORT_AGENTS,
+        },
+    )
+    return engine.run_locked_bootstrap(demos=demos, specs=specs)

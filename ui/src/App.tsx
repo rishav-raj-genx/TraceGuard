@@ -1,5 +1,5 @@
 import { Shield } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent, ReactElement } from "react";
 import { ApiError, exportDataset, exportTests, getCalibration, getHealth, getTrace, judgeTrace, listTraces, saveDownload, saveReview } from "./api";
 import TraceList from "./components/TraceList";
@@ -7,6 +7,15 @@ import SpanWaterfall from "./components/SpanWaterfall";
 import ReviewPane, { assessReview, cohortKey, reviewDraft, storedCohorts } from "./components/ReviewPane";
 import type { CalibrationState, ExportKind, ReviewDraft } from "./components/ReviewPane";
 import type { CalibrationCohort, InitialSnapshot, JudgeRun, ReviewLabel, TraceDetail, TracePage, TraceQuery } from "./types";
+
+const GuardWorkspace = lazy(() => import("./components/GuardWorkspace"));
+
+type Workspace = "reviewer" | "guard";
+interface WorkspaceTab { id: Workspace; label: string }
+const workspaceTabs: WorkspaceTab[] = [
+  { id: "reviewer", label: "Trace Reviewer" },
+  { id: "guard", label: "Kill-Switch & MCP Gate" },
+];
 
 interface ListState { key: string; page: TracePage | null; loading: boolean; error: string | null }
 interface DetailState { id: string | null; detail: TraceDetail | null; loading: boolean; error: string | null }
@@ -19,7 +28,11 @@ interface ReviewSession {
   traceId: string; draft: ReviewDraft; baseline: ReviewDraft; hasLabel: boolean; baselineHasLabel: boolean;
   error: string | null; feedback: string | null;
 }
-type Navigation = { kind: "select"; id: string | null; reveal?: boolean } | { kind: "query"; query: TraceQuery; edge?: "first" | "last" } | { kind: "refresh" };
+type Navigation =
+  | { kind: "select"; id: string | null; reveal?: boolean }
+  | { kind: "query"; query: TraceQuery; edge?: "first" | "last" }
+  | { kind: "refresh" }
+  | { kind: "inspect"; id: string };
 interface OperationState { traceId: string | null; busy: boolean; error: string | null; feedback: string | null; run: JudgeRun | null }
 function dirtySession(session: ReviewSession | null): boolean {
   return session !== null && (session.hasLabel !== session.baselineHasLabel || JSON.stringify(session.draft) !== JSON.stringify(session.baseline));
@@ -44,6 +57,11 @@ function initialReview(detail: TraceDetail | null): ReviewSession | null {
     baselineHasLabel: detail.review !== null, error: null, feedback: null };
 }
 export default function App({ initialSnapshot }: AppProps): ReactElement {
+  const [workspace, setWorkspace] = useState<Workspace>("reviewer");
+  const [guardMounted, setGuardMounted] = useState<boolean>(false);
+  const workspaceRef = useRef<Workspace>(workspace);
+  workspaceRef.current = workspace;
+  const workspaceButtons = useRef<Record<Workspace, HTMLButtonElement | null>>({ reviewer: null, guard: null });
   const [query, setQuery] = useState<TraceQuery>({ label: null, source: null, q: "", limit: 50, offset: 0 });
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(initialSnapshot?.detail?.trace.trace_id ?? null);
   const [listRevision, setListRevision] = useState<number>(0);
@@ -72,10 +90,16 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
   const navigationDialog = useRef<HTMLDialogElement | null>(null);
   const cancelNavigation = useRef<HTMLButtonElement | null>(null);
   const nextEdge = useRef<"first" | "last">("first");
+  const jumpTargetRef = useRef<string | null>(null);
+  const pendingSpanNameRef = useRef<string | null>(null);
   const editor = useRef<HTMLTextAreaElement | null>(null);
   const focusEditor = useRef<boolean>(false);
   const composing = useRef<boolean>(false);
-  const [health, setHealth] = useState<{ remote: boolean | null; error: string | null }>({ remote: initialSnapshot?.health.remote_judge_enabled ?? null, error: null });
+  const [health, setHealth] = useState<{ remote: boolean | null; publicDemo: boolean | null; error: string | null }>({
+    remote: initialSnapshot?.health.remote_judge_enabled ?? null,
+    publicDemo: initialSnapshot?.health.public_demo ?? null,
+    error: null,
+  });
   const [healthRevision, setHealthRevision] = useState<number>(0);
   const [judging, setJudging] = useState<OperationState>({ traceId: null, busy: false, error: null, feedback: null, run: null });
   const judgeLock = useRef<boolean>(false);
@@ -130,10 +154,10 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
     if (initialHealth.current && healthRevision === 0) return;
     initialHealth.current = false;
     const controller = new AbortController();
-    setHealth({ remote: null, error: null });
+    setHealth({ remote: null, publicDemo: null, error: null });
     async function load(): Promise<void> {
-      try { const result = await getHealth(controller.signal); if (!controller.signal.aborted) setHealth({ remote: result.remote_judge_enabled, error: null }); }
-      catch (error: unknown) { if (!controller.signal.aborted) setHealth({ remote: null, error: errorMessage(error) }); }
+      try { const result = await getHealth(controller.signal); if (!controller.signal.aborted) setHealth({ remote: result.remote_judge_enabled, publicDemo: result.public_demo, error: null }); }
+      catch (error: unknown) { if (!controller.signal.aborted) setHealth({ remote: null, publicDemo: null, error: errorMessage(error) }); }
     }
     void load();
     return () => controller.abort();
@@ -161,6 +185,10 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
         }
         setList({ key, page, loading: false, error: null });
         if (!page.items.some((item) => item.trace_id === selectedRef.current)) {
+          if (jumpTargetRef.current !== null && jumpTargetRef.current === selectedRef.current) {
+            nextEdge.current = "first";
+            return;
+          }
           const candidate = nextEdge.current === "last" ? page.items.at(-1) : page.items[0];
           if (selectedRef.current === null && candidate !== undefined) {
             const detailController = new AbortController();
@@ -200,6 +228,14 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
         if (!controller.signal.aborted) {
           setDetail({ id, detail: result, loading: false, error: null });
           syncReview(result);
+          if (jumpTargetRef.current === id) jumpTargetRef.current = null;
+          if (pendingSpanNameRef.current !== null) {
+            const targetSpan = result.spans.find((span) => span.name === pendingSpanNameRef.current);
+            if (targetSpan !== undefined) {
+              setSpanSelection({ traceId: id, spanId: targetSpan.span_id });
+            }
+            pendingSpanNameRef.current = null;
+          }
         }
       } catch (error: unknown) {
         if (!controller.signal.aborted) setDetail({ id, detail: null, loading: false, error: errorMessage(error) });
@@ -243,9 +279,30 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
     setExporting((current) => current.traceId === selectedRef.current ? { ...current, error: null, feedback: null } : current);
   }
   function commitNavigation(action: Navigation): void {
-    if (action.kind === "query") { nextEdge.current = action.edge ?? "first"; setQuery(action.query); }
-    else if (action.kind === "refresh") refreshNow();
-    else { selectedRef.current = action.id; setSelectedTraceId(action.id); }
+    if (action.kind === "query") {
+      jumpTargetRef.current = null;
+      nextEdge.current = action.edge ?? "first";
+      setQuery(action.query);
+    } else if (action.kind === "refresh") {
+      refreshNow();
+    } else if (action.kind === "inspect") {
+      jumpTargetRef.current = action.id;
+      pendingSpanNameRef.current = "policy_gate";
+      selectedRef.current = action.id;
+      setSelectedTraceId(action.id);
+      setQuery((current) => ({ label: null, source: null, q: "", limit: current.limit, offset: 0 }));
+      setListRevision((revision) => revision + 1);
+      setDetailRevision((revision) => revision + 1);
+      selectWorkspace("reviewer");
+      if (narrow) {
+        focusWaterfall.current = true;
+        setActivePane("waterfall");
+      }
+    } else {
+      jumpTargetRef.current = null;
+      selectedRef.current = action.id;
+      setSelectedTraceId(action.id);
+    }
     if (narrow && action.kind === "select" && action.id !== null && action.reveal) {
       focusWaterfall.current = true;
       setActivePane("waterfall");
@@ -362,7 +419,7 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
   }
   useLayoutEffect(() => {
     function keydown(event: globalThis.KeyboardEvent): void {
-      if (composing.current || event.isComposing || event.keyCode === 229 || pendingRef.current !== null) return;
+      if (workspaceRef.current !== "reviewer" || composing.current || event.isComposing || event.keyCode === 229 || pendingRef.current !== null) return;
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.altKey) {
         if (sessionRef.current?.traceId === selectedRef.current) { event.preventDefault(); if (!event.repeat) void persistReview(); }
         return;
@@ -422,6 +479,22 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
     setActivePane(tab.id);
     tabButtons.current[tab.id]?.focus();
   }
+  function selectWorkspace(next: Workspace): void {
+    workspaceRef.current = next;
+    setWorkspace(next);
+    if (next === "guard") setGuardMounted(true);
+  }
+  function workspaceTabKey(event: KeyboardEvent<HTMLButtonElement>, index: number): void {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
+    const next = event.key === "ArrowRight" ? (index + 1) % workspaceTabs.length
+      : event.key === "ArrowLeft" ? (index + workspaceTabs.length - 1) % workspaceTabs.length
+        : event.key === "Home" ? 0 : event.key === "End" ? workspaceTabs.length - 1 : null;
+    const tab = next === null ? undefined : workspaceTabs[next];
+    if (tab === undefined) return;
+    event.preventDefault();
+    selectWorkspace(tab.id);
+    workspaceButtons.current[tab.id]?.focus();
+  }
   return (
     <div className="app-shell flex min-h-dvh flex-col">
       <header className="app-header flex items-center justify-between gap-4">
@@ -431,13 +504,45 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
           </span>
           <div>
             <p className="brand-name">TraceGuard</p>
-            <p className="brand-description">Local trace review</p>
+            <p className="brand-description">{health.publicDemo === true ? "Public demo sandbox" : "Local trace review"}</p>
           </div>
         </div>
-        <span className="scaffold-label">Local reviewer</span>
+        <div role="tablist" aria-label="Workspaces" className="workspace-tabs">
+          {workspaceTabs.map((tab, index) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              id={`workspace-tab-${tab.id}`}
+              aria-controls={`workspace-panel-${tab.id}`}
+              aria-selected={workspace === tab.id}
+              tabIndex={workspace === tab.id ? 0 : -1}
+              className="workspace-tab"
+              ref={(node) => { workspaceButtons.current[tab.id] = node; }}
+              onClick={() => selectWorkspace(tab.id)}
+              onKeyDown={(event) => workspaceTabKey(event, index)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <span className="scaffold-label">{health.publicDemo === true ? "Shared sandbox" : health.error !== null ? "Server unavailable" : "Local reviewer"}</span>
       </header>
 
-      <main className="workspace flex min-h-0 flex-1 flex-col" aria-labelledby="workspace-title" data-reviewer-ready={reviewerReady}>
+      {health.publicDemo === true && (
+        <aside className="sandbox-banner" role="status" aria-label="Public demo sandbox notice">
+          Public Demo Sandbox: shared synthetic data only; state is ephemeral and resets on fresh instance restarts.
+        </aside>
+      )}
+
+      <main
+        id="workspace-panel-reviewer"
+        role="tabpanel"
+        aria-labelledby="workspace-tab-reviewer"
+        hidden={workspace !== "reviewer"}
+        className="workspace flex min-h-0 flex-1 flex-col"
+        data-reviewer-ready={reviewerReady}
+      >
         <div className="workspace-heading">
           <p className="eyebrow">Reviewer workspace</p>
           <h1 id="workspace-title">Every trace tells a story.</h1>
@@ -476,8 +581,30 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
                     : currentDetail.error !== null ? <div role="alert"><p>{currentDetail.error}</p>
                       <button type="button" className="mt-3 rounded border p-2 focus-visible:outline-2"
                         onClick={() => setDetailRevision((revision) => revision + 1)}>Retry details</button></div>
-                      : currentDetail.detail !== null && <article aria-label="Selected trace" data-trace-id={currentDetail.detail.trace.trace_id}>
-                        <h3 className="font-medium">{currentDetail.detail.trace.name || "Untitled trace"}</h3>
+                      : currentDetail.detail !== null && (() => {
+                        const matchedSummary = currentList.page?.items.find((item) => item.trace_id === currentDetail.detail?.trace.trace_id) ?? null;
+                        const guardBadge = matchedSummary?.guard ?? null;
+                        return <article aria-label="Selected trace" data-trace-id={currentDetail.detail.trace.trace_id}>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-medium">{currentDetail.detail.trace.name || "Untitled trace"}</h3>
+                          {guardBadge !== null && (
+                            <span
+                              className={`guard-status-badge ${
+                                guardBadge.decision === "ALLOW"
+                                  ? "guard-status-allow"
+                                  : guardBadge.decision === "BLOCK_POLICY"
+                                    ? "guard-status-block"
+                                    : "guard-status-halt"
+                              }`}
+                            >
+                              {guardBadge.decision === "ALLOW"
+                                ? `ALLOW ${guardBadge.http_status}`
+                                : guardBadge.decision === "BLOCK_POLICY"
+                                  ? `BLOCKED ${guardBadge.http_status}`
+                                  : `HALTED ${guardBadge.http_status}`}
+                            </span>
+                          )}
+                        </div>
                         <p className="mt-2 text-xs text-[#586a61]">{currentDetail.detail.trace.source === "seed" ? "Seed demo" : currentDetail.detail.trace.source}
                           {" · "}{currentDetail.detail.spans.length} spans · {currentDetail.detail.trace.total_tokens} tokens</p>
                         <details className="trace-payloads"><summary>Trace input and output</summary>
@@ -494,7 +621,8 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
                           onSelect={(spanId) => {
                             if (selectedTraceId !== null) setSpanSelection({ traceId: selectedTraceId, spanId });
                           }} />
-                      </article>}
+                      </article>;
+                      })()}
               </div>
             </div>
           </section>
@@ -518,8 +646,31 @@ export default function App({ initialSnapshot }: AppProps): ReactElement {
         </div>
       </main>
 
+      <section
+        id="workspace-panel-guard"
+        role="tabpanel"
+        aria-labelledby="workspace-tab-guard"
+        hidden={workspace !== "guard"}
+        className="workspace flex min-h-0 flex-1 flex-col"
+      >
+        {guardMounted && (
+          <Suspense fallback={<p role="status" className="text-sm">Loading Kill-Switch &amp; MCP Gate…</p>}>
+            <GuardWorkspace
+              visible={workspace === "guard"}
+              narrow={narrow}
+              publicDemo={health.publicDemo}
+              healthError={health.error}
+              onRetryHealth={() => setHealthRevision((revision) => revision + 1)}
+              onInspectTrace={(traceId) => requestNavigation({ kind: "inspect", id: traceId })}
+            />
+          </Suspense>
+        )}
+      </section>
+
       <footer className="app-footer">
-        Local trace review · J/K navigate · G/B label · E edit · Cmd/Ctrl+Enter save
+        {workspace === "reviewer"
+          ? "Local trace review · J/K navigate · G/B label · E edit · Cmd/Ctrl+Enter save"
+          : "Kill-Switch & MCP Gate · Deterministic policy simulator and audit ledger"}
       </footer>
       <dialog ref={navigationDialog} className="unsaved-dialog" aria-labelledby="unsaved-title" aria-describedby="unsaved-description"
         onCancel={(event) => { event.preventDefault(); setPending(null); }}>

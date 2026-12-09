@@ -48,7 +48,13 @@ from traceguard.storage import Storage, StorageError
 @pytest.fixture(autouse=True)
 def clean_settings_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in os.environ:
-        if name.startswith("TRACEGUARD_") or name in {"GEMINI_API_KEY", "GROQ_API_KEY"}:
+        if name.startswith("TRACEGUARD_") or name in {
+            "GEMINI_API_KEY",
+            "GROQ_API_KEY",
+            "HOST",
+            "PORT",
+            "RENDER_EXTERNAL_URL",
+        }:
             monkeypatch.delenv(name)
 
 
@@ -110,10 +116,17 @@ def test_example_contains_all_variables_and_loads_safely() -> None:
     assert names == {
         "TRACEGUARD_DB_PATH",
         "TRACEGUARD_HOST",
+        "HOST",
         "TRACEGUARD_PORT",
+        "PORT",
         "TRACEGUARD_CORS_ORIGINS",
+        "TRACEGUARD_ALLOWED_ORIGINS",
         "TRACEGUARD_UI_DIST",
+        "TRACEGUARD_PUBLIC_DEMO",
+        "TRACEGUARD_ALLOW_LIVE_JUDGE",
         "TRACEGUARD_ALLOW_REMOTE_JUDGE",
+        "TRACEGUARD_TRUSTED_PROXY_IPS",
+        "RENDER_EXTERNAL_URL",
         "GEMINI_API_KEY",
         "GROQ_API_KEY",
         "TRACEGUARD_GEMINI_MODEL",
@@ -799,13 +812,15 @@ def test_health_response_uses_strict_literals_and_booleans() -> None:
     health = m.HealthResponse(ui_available=False, remote_judge_enabled=False)
     assert health.model_dump() == {
         "status": "ok",
-        "schema_version": 1,
+        "schema_version": 2,
         "ui_available": False,
         "remote_judge_enabled": False,
+        "public_demo": False,
     }
     for changes in (
         {"schema_version": True},
-        {"schema_version": 2},
+        {"schema_version": 1},
+        {"schema_version": 3},
         {"ui_available": 0},
         {"remote_judge_enabled": "false"},
         {"status": "error"},
@@ -1305,20 +1320,30 @@ async def _raw_api_request(
 class TestLocalAPI:
     def test_exact_api_routes_and_keyless_health(self, api_client: TestClient) -> None:
         health = m.HealthResponse.model_validate_json(api_client.get("/api/health").content)
-        assert health.status == "ok" and health.schema_version == 1
+        assert health.status == "ok" and health.schema_version == 2
         assert health.ui_available and not health.remote_judge_enabled
         assert isinstance(api_client.app, FastAPI)
         schema = api_client.app.openapi()
         assert set(schema["paths"]) == {
             "/api/health",
+            "/healthz",
             "/api/traces",
             "/api/traces/{trace_id}",
             "/api/ingest",
             "/api/traces/{trace_id}/review",
             "/api/traces/{trace_id}/judge",
+            "/api/v1/traces/{trace_id}/judge",
             "/api/calibration",
             "/api/export/tests",
+            "/api/v1/export-tests",
             "/api/export/dataset",
+            "/api/v1/guard/evaluate",
+            "/api/v1/guard/state",
+            "/api/v1/guard/kill-switch",
+            "/api/v1/guard/policies/{rule_id}",
+            "/api/v1/guard/audit",
+            "/api/v1/guard/audit/verify",
+            "/api/v1/guard/scenarios",
         }
         assert set(schema["paths"]["/api/traces"]["get"]["responses"]) >= {
             "200",
@@ -3357,7 +3382,7 @@ sys.stdout.write("safe repeated imports and help\\n")
             "synchronous": 1,
             "foreign_keys": 1,
             "busy_timeout": 5000,
-            "user_version": 1,
+            "user_version": 2,
         }
         assert all(item["probe_status"] == "unchecked" for item in report["providers"])
         assert all(item["key_present"] for item in report["providers"][:2])
@@ -3961,7 +3986,7 @@ def test_phase6_workflow_has_portable_offline_contract() -> None:
     assert concurrency["cancel-in-progress"] is True
     assert isinstance(concurrency["group"], str) and "${{ github.ref }}" in concurrency["group"]
     jobs = mapping(workflow["jobs"])
-    assert set(jobs) == {"evals"}
+    assert set(jobs) == {"evals", "container-smoke"}
     job = mapping(jobs["evals"])
     assert type(job["timeout-minutes"]) is int and 1 <= job["timeout-minutes"] <= 20
     assert job["runs-on"] == "${{ matrix.os }}"
@@ -4040,6 +4065,28 @@ def test_phase6_workflow_has_portable_offline_contract() -> None:
     }
     assert "secrets." not in text and "--run-judge" not in text and "--ping" not in text
     assert not re.search(r"\b(?:npm|npx|yarn|docker)\b", "\n".join(str(c) for c in commands))
+
+    container_job = mapping(jobs["container-smoke"])
+    timeout = container_job["timeout-minutes"]
+    assert type(timeout) is int and 1 <= timeout <= 20
+    assert container_job["runs-on"] == "ubuntu-latest"
+    c_env = mapping(container_job["env"])
+    assert c_env["TRACEGUARD_PUBLIC_DEMO"] == "false"
+    assert c_env["TRACEGUARD_ALLOW_LIVE_JUDGE"] == "false"
+    assert c_env["TRACEGUARD_ALLOW_REMOTE_JUDGE"] == "false"
+    for key in (
+        "TRACEGUARD_OLLAMA_MODEL",
+        "TRACEGUARD_TARGET",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        assert c_env[key] == ""
+    c_steps = [mapping(step) for step in container_job["steps"]]
+    c_commands = [str(step["run"]) for step in c_steps if "run" in step]
+    assert "docker build --tag traceguard:r2-local ." in c_commands
+    assert "uv run --no-sync pytest -v tests/test_deployment.py" in c_commands
+    assert not re.search(r"\bdocker\s+(?:push|login)\b", "\n".join(c_commands))
 
 
 def test_phase6_editable_source_install_spaces_unicode_and_alternate_cwd(tmp_path: Path) -> None:
@@ -4159,3 +4206,52 @@ def test_phase6_editable_source_install_spaces_unicode_and_alternate_cwd(tmp_pat
         ),
         encoding="utf-8",
     )
+
+
+def test_guard_models_and_reserved_source_ingest_rejection(api_client: TestClient) -> None:
+    req = m.GuardEvaluationRequest(
+        agent_id="agent-1",
+        agent_group="support-agents",
+        tool_name="query_customer_db",
+        arguments={"order_id": "123"},
+    )
+    assert req.session_id is None
+    with pytest.raises(ValidationError):
+        m.GuardEvaluationRequest(
+            agent_id="agent-1",
+            agent_group="support-agents",
+            tool_name="query_customer_db",
+            arguments={"blob": "x" * 16500},
+        )
+    with pytest.raises(ValidationError):
+        m.GuardKillSwitchUpdate(scope="global", target="support-agents", enabled=True, reason="x")
+    with pytest.raises(ValidationError):
+        m.GuardTraceBadge(decision="ALLOW", http_status=403)
+
+    gate_tid = f"mcp_policy_gate:{'c' * 64}"
+    payload = {
+        "traces": [
+            {
+                "trace": {
+                    "trace_id": gate_tid,
+                    "source": "mcp_policy_gate",
+                    "name": "forged",
+                    "started_at": "2026-12-06T00:00:00Z",
+                    "ended_at": "2026-12-06T00:00:01Z",
+                    "status": "ok",
+                    "user_input": {},
+                    "output": {},
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                    "latency_ms": 1.0,
+                    "attributes": {},
+                    "created_at": "2026-12-06T00:00:00Z",
+                },
+                "spans": [],
+            }
+        ]
+    }
+    response = api_client.post("/api/ingest", json=payload)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"

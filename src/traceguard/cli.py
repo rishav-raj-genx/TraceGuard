@@ -120,9 +120,15 @@ def _settings(ctx: typer.Context, **updates: object) -> Settings:
 
 
 def _replace_settings(settings: Settings, **updates: object) -> Settings:
+    data = settings.model_dump()
+    if (
+        "cors_origins" not in settings.model_fields_set
+        and "allowed_origins" not in settings.model_fields_set
+    ):
+        data["cors_origins"] = ()
     return Settings.model_validate(
         {
-            **settings.model_dump(),
+            **data,
             "gemini_api_key": settings.gemini_api_key,
             "groq_api_key": settings.groq_api_key,
             **updates,
@@ -406,7 +412,7 @@ def _ui_available(settings: Settings) -> bool:
 @app.command()
 def ui(
     ctx: typer.Context,
-    host: Annotated[str | None, typer.Option("--host", help="Loopback bind host")] = None,
+    host: Annotated[str | None, typer.Option("--host", help="Bind host")] = None,
     port: Annotated[int | None, typer.Option("--port", help="Local HTTP port")] = None,
     no_open: Annotated[bool, typer.Option("--no-open", help="Do not open a browser")] = False,
 ) -> None:
@@ -427,7 +433,11 @@ def ui(
         warnings = _Warnings()
         if not _ui_available(settings):
             warnings.emit("UI build unavailable; run pnpm --dir ui build; API remains available")
-        url_host = f"[{settings.host}]" if settings.host == "::1" else settings.host
+        url_host = (
+            f"[{settings.host}]"
+            if ":" in settings.host and not settings.host.startswith("[")
+            else settings.host
+        )
         url = f"http://{url_host}:{settings.port}"
 
         class BrowserServer(uvicorn.Server):

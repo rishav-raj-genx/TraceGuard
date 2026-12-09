@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: traceguard-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeployTrigger: "off"
+    envVars:
+      - key: TRACEGUARD_PUBLIC_DEMO
+        value: "true"
+      - key: TRACEGUARD_ALLOW_LIVE_JUDGE
+        value: "false"
+      - key: TRACEGUARD_ALLOW_REMOTE_JUDGE
+        value: "false"
+      - key: TRACEGUARD_DB_PATH
+        value: /tmp/traceguard.db
+      - key: TRACEGUARD_UI_DIST
+        value: /app/ui/dist
+      - key: TRACEGUARD_HOST
+        value: 0.0.0.0
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: TRACEGUARD_ALLOWED_ORIGINS
+        sync: false

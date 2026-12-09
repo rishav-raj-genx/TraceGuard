@@ -24,6 +24,10 @@ from traceguard.config import (
 from traceguard.models import (
     CanonicalId,
     CanonicalModel,
+    GuardAuditEntry,
+    GuardAuditPage,
+    GuardAuditVerification,
+    GuardDecision,
     JudgeRun,
     Review,
     ReviewInput,
@@ -37,7 +41,7 @@ from traceguard.models import (
 )
 from traceguard.scrubber import scrub
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 _POOL_SIZE: Final = 4
 _BUSY_TIMEOUT_MS: Final = 5_000
 _WAL_RETRY_INTERVAL_SECONDS: Final = 0.01
@@ -53,7 +57,19 @@ _JSON_FIELDS: Final = {
 }
 _TIMESTAMP_FIELDS: Final = frozenset({"started_at", "ended_at", "created_at", "updated_at"})
 _SUMMARY_SELECT: Final = ", ".join(
-    f"t.{name}" for name in TraceSummary.model_fields if name != "review_label"
+    f"t.{name}" for name in TraceSummary.model_fields if name not in ("review_label", "guard")
+)
+_EXPECTED_CONTROLS: Final[tuple[tuple[str, str], ...]] = (
+    ("global", "*"),
+    ("group", "finance-agents"),
+    ("group", "ot-scada-agents"),
+    ("group", "support-agents"),
+)
+_EXPECTED_POLICIES: Final[tuple[str, ...]] = (
+    "block_pii_bulk_export",
+    "enforce_plc_safety_bounds",
+    "block_sql_and_prompt_injection",
+    "block_unauthorized_destructive_ops",
 )
 SqlValue: TypeAlias = str | int | float | None
 Table: TypeAlias = Literal["traces", "spans", "reviews", "judge_runs"]
@@ -65,6 +81,10 @@ class StorageError(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__(self.message)
+
+
+class CapacityError(StorageError):
+    message: ClassVar[str] = "Audit ledger capacity reached"
 
 
 class ConflictError(StorageError):
@@ -87,12 +107,22 @@ class _ConnectionCleanupError(StorageError):
         self.connection = connection
 
 
-def _identifier(column: str) -> str:
+def _identifier_v1(column: str) -> str:
     digest = f"substr({column}, instr({column}, ':') + 1)"
     return (
         f"((length({column}) = 32 AND {column} NOT GLOB '*[^0-9a-f]*') OR "
         f"(substr({column}, 1, instr({column}, ':') - 1) "
         "IN ('otlp', 'gemini_cli', 'codex_cli', 'seed') AND "
+        f"length({digest}) = 64 AND {digest} NOT GLOB '*[^0-9a-f]*'))"
+    )
+
+
+def _identifier(column: str) -> str:
+    digest = f"substr({column}, instr({column}, ':') + 1)"
+    return (
+        f"((length({column}) = 32 AND {column} NOT GLOB '*[^0-9a-f]*') OR "
+        f"(substr({column}, 1, instr({column}, ':') - 1) "
+        "IN ('otlp', 'gemini_cli', 'codex_cli', 'seed', 'mcp_policy_gate') AND "
         f"length({digest}) = 64 AND {digest} NOT GLOB '*[^0-9a-f]*'))"
     )
 
@@ -136,10 +166,12 @@ def _json(column: str, *, kind: str | None = None, maximum: int | None = None) -
     return f"{column} TEXT NOT NULL CHECK({' AND '.join(checks)})"
 
 
-_SCHEMA: Final[tuple[str, ...]] = (
-    f"""CREATE TABLE traces (
+def _traces_ddl(name: str = "traces") -> str:
+    return f"""CREATE TABLE {name} (
         trace_id TEXT NOT NULL PRIMARY KEY CHECK({_identifier("trace_id")}),
-        source TEXT NOT NULL CHECK(source IN ('sdk','otlp','gemini_cli','codex_cli','seed')),
+        source TEXT NOT NULL CHECK(
+            source IN ('sdk','otlp','gemini_cli','codex_cli','seed','mcp_policy_gate')
+        ),
         {_text("name")}, {_timestamp("started_at")}, {_timestamp("ended_at", nullable=True)},
         status TEXT NOT NULL CHECK(status IN ('ok','error','incomplete')),
         {_json("user_input")}, {_json("output")},
@@ -150,8 +182,11 @@ _SCHEMA: Final[tuple[str, ...]] = (
         CHECK(ended_at IS NULL OR julianday(ended_at) >= julianday(started_at)),
         CHECK((source = 'sdk' AND length(trace_id) = 32) OR
               (source <> 'sdk' AND substr(trace_id, 1, length(source) + 1) = source || ':'))
-    )""",
-    f"""CREATE TABLE spans (
+    )"""
+
+
+def _spans_ddl(name: str = "spans") -> str:
+    return f"""CREATE TABLE {name} (
         trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
         span_id TEXT NOT NULL CHECK({_identifier("span_id")}),
         parent_span_id TEXT NULL CHECK(parent_span_id IS NULL OR {_identifier("parent_span_id")}),
@@ -166,16 +201,19 @@ _SCHEMA: Final[tuple[str, ...]] = (
             DEFERRABLE INITIALLY DEFERRED,
         CHECK(parent_span_id IS NULL OR parent_span_id <> span_id),
         CHECK(ended_at IS NULL OR julianday(ended_at) >= julianday(started_at))
-    )""",
-    f"""CREATE TABLE reviews (
+    )"""
+
+
+_REVIEWS_DDL: Final[str] = f"""CREATE TABLE reviews (
         trace_id TEXT NOT NULL PRIMARY KEY REFERENCES traces(trace_id) ON DELETE CASCADE,
         label TEXT NOT NULL CHECK(label IN ('GOOD','BAD')),
         {_text("notes")}, {_text("corrected_output", nullable=True)},
         {_json("must_contain", kind="array", maximum=50)},
         {_json("must_not_contain", kind="array", maximum=50)},
         {_duration("max_latency_ms", nullable=True, positive=True)}, {_timestamp("updated_at")}
-    )""",
-    f"""CREATE TABLE judge_runs (
+    )"""
+
+_JUDGE_RUNS_DDL: Final[str] = f"""CREATE TABLE judge_runs (
         id TEXT NOT NULL PRIMARY KEY CHECK(length(id) = 36 AND
             substr(id,9,1) = '-' AND substr(id,14,1) = '-' AND
             substr(id,19,1) = '-' AND substr(id,24,1) = '-' AND
@@ -202,12 +240,123 @@ _SCHEMA: Final[tuple[str, ...]] = (
               (status <> 'ok' AND verdict IS NULL AND error_code IS NOT NULL)),
         CHECK((provider = 'none' AND model = 'none' AND resolved_model IS NULL
                AND status = 'unavailable') OR (provider <> 'none' AND model <> 'none'))
+    )"""
+
+_GUARD_CONTROLS_DDL: Final[str] = f"""CREATE TABLE guard_controls (
+        scope TEXT NOT NULL CHECK(scope IN ('global','group')),
+        target TEXT NOT NULL CHECK(
+            (scope = 'global' AND target = '*') OR
+            (scope = 'group' AND target IN ('finance-agents','ot-scada-agents','support-agents'))
+        ),
+        enabled INTEGER NOT NULL CHECK(typeof(enabled) = 'integer' AND enabled IN (0, 1)),
+        {_text("reason", maximum=500)},
+        {_timestamp("updated_at")},
+        PRIMARY KEY(scope, target)
+    )"""
+
+_GUARD_POLICIES_DDL: Final[str] = f"""CREATE TABLE guard_policies (
+        rule_id TEXT NOT NULL PRIMARY KEY CHECK(rule_id IN (
+            'block_pii_bulk_export',
+            'enforce_plc_safety_bounds',
+            'block_sql_and_prompt_injection',
+            'block_unauthorized_destructive_ops'
+        )),
+        enabled INTEGER NOT NULL CHECK(typeof(enabled) = 'integer' AND enabled IN (0, 1)),
+        {_timestamp("updated_at")}
+    )"""
+
+_GUARD_AUDIT_LOG_DDL: Final[str] = f"""CREATE TABLE guard_audit_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        trace_id TEXT NOT NULL UNIQUE REFERENCES traces(trace_id) ON DELETE RESTRICT,
+        {_timestamp("timestamp")},
+        agent_id TEXT NOT NULL CHECK(
+            typeof(agent_id) = 'text' AND length(agent_id) BETWEEN 1 AND 64
+        ),
+        agent_group TEXT NOT NULL CHECK(
+            agent_group IN ('finance-agents','ot-scada-agents','support-agents')
+        ),
+        tool_name TEXT NOT NULL CHECK(tool_name IN (
+            'query_customer_db','export_pii_csv','modify_plc_setpoint',
+            'wire_transfer','delete_records','drop_table','truncate_table'
+        )),
+        decision TEXT NOT NULL CHECK(decision IN ('ALLOW','BLOCK_POLICY','HALT_KILL_SWITCH')),
+        http_status INTEGER NOT NULL CHECK(typeof(http_status) = 'integer' AND (
+            (decision = 'ALLOW' AND http_status = 200) OR
+            (decision = 'BLOCK_POLICY' AND http_status = 403) OR
+            (decision = 'HALT_KILL_SWITCH' AND http_status = 409)
+        )),
+        rule_id TEXT NOT NULL CHECK(rule_id IN (
+            'block_pii_bulk_export','enforce_plc_safety_bounds',
+            'block_sql_and_prompt_injection','block_unauthorized_destructive_ops',
+            'global_kill_switch','group_kill_switch','allow'
+        )),
+        {_duration("latency_ms")},
+        {_json("payload_json", kind="object")},
+        payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256) = 64 AND
+            payload_sha256 NOT GLOB '*[^0-9a-f]*'),
+        prev_hash TEXT NOT NULL CHECK(length(prev_hash) = 64 AND
+            prev_hash NOT GLOB '*[^0-9a-f]*'),
+        entry_hash TEXT NOT NULL CHECK(length(entry_hash) = 64 AND
+            entry_hash NOT GLOB '*[^0-9a-f]*')
+    )"""
+
+_SCHEMA_V1: Final[tuple[str, ...]] = (
+    f"""CREATE TABLE traces (
+        trace_id TEXT NOT NULL PRIMARY KEY CHECK({_identifier_v1("trace_id")}),
+        source TEXT NOT NULL CHECK(source IN ('sdk','otlp','gemini_cli','codex_cli','seed')),
+        {_text("name")}, {_timestamp("started_at")}, {_timestamp("ended_at", nullable=True)},
+        status TEXT NOT NULL CHECK(status IN ('ok','error','incomplete')),
+        {_json("user_input")}, {_json("output")},
+        {_counter("input_tokens")}, {_counter("output_tokens")}, {_counter("total_tokens")},
+        {_duration("latency_ms")}, {_json("attributes", kind="object")},
+        {_timestamp("created_at")},
+        CHECK(total_tokens = input_tokens + output_tokens),
+        CHECK(ended_at IS NULL OR julianday(ended_at) >= julianday(started_at)),
+        CHECK((source = 'sdk' AND length(trace_id) = 32) OR
+              (source <> 'sdk' AND substr(trace_id, 1, length(source) + 1) = source || ':'))
     )""",
+    f"""CREATE TABLE spans (
+        trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+        span_id TEXT NOT NULL CHECK({_identifier_v1("span_id")}),
+        parent_span_id TEXT NULL CHECK(
+            parent_span_id IS NULL OR {_identifier_v1("parent_span_id")}
+        ),
+        {_text("name")},
+        kind TEXT NOT NULL CHECK(kind IN ('agent','llm','tool','retrieval','other')),
+        {_timestamp("started_at")}, {_timestamp("ended_at", nullable=True)},
+        status TEXT NOT NULL CHECK(status IN ('ok','error','incomplete')),
+        {_json("input_payload")}, {_json("output_payload")}, {_json("attributes", kind="object")},
+        {_counter("input_tokens")}, {_counter("output_tokens")}, {_duration("latency_ms")},
+        PRIMARY KEY(trace_id, span_id),
+        FOREIGN KEY(trace_id, parent_span_id) REFERENCES spans(trace_id, span_id)
+            DEFERRABLE INITIALLY DEFERRED,
+        CHECK(parent_span_id IS NULL OR parent_span_id <> span_id),
+        CHECK(ended_at IS NULL OR julianday(ended_at) >= julianday(started_at))
+    )""",
+    _REVIEWS_DDL,
+    _JUDGE_RUNS_DDL,
     "CREATE INDEX traces_order_idx ON traces(started_at DESC, trace_id ASC)",
     "CREATE INDEX spans_parent_idx ON spans(trace_id, parent_span_id)",
     "CREATE INDEX reviews_label_idx ON reviews(label, trace_id)",
     "CREATE INDEX judge_runs_cohort_idx ON judge_runs"
     "(trace_id, rubric_hash, provider, model, resolved_model, created_at DESC, id ASC)",
+)
+
+_SCHEMA: Final[tuple[str, ...]] = (
+    _traces_ddl(),
+    _spans_ddl(),
+    _REVIEWS_DDL,
+    _JUDGE_RUNS_DDL,
+    _GUARD_CONTROLS_DDL,
+    _GUARD_POLICIES_DDL,
+    _GUARD_AUDIT_LOG_DDL,
+    "CREATE INDEX traces_order_idx ON traces(started_at DESC, trace_id ASC)",
+    "CREATE INDEX spans_parent_idx ON spans(trace_id, parent_span_id)",
+    "CREATE INDEX reviews_label_idx ON reviews(label, trace_id)",
+    "CREATE INDEX judge_runs_cohort_idx ON judge_runs"
+    "(trace_id, rubric_hash, provider, model, resolved_model, created_at DESC, id ASC)",
+    "CREATE INDEX guard_audit_timestamp_idx ON guard_audit_log(timestamp, seq)",
+    "CREATE INDEX guard_audit_decision_idx ON guard_audit_log(decision, seq)",
 )
 
 
@@ -222,30 +371,116 @@ def _scalar(connection: sqlite3.Connection, sql: str) -> object:
         cursor.close()
 
 
+def _validate_schema_ddl(connection: sqlite3.Connection, schema: tuple[str, ...]) -> None:
+    for statement in schema:
+        name = statement.split()[2]
+        cursor = connection.execute("SELECT sql FROM sqlite_master WHERE name = ?", (name,))
+        try:
+            row = cursor.fetchone()
+            if row is None:
+                raise StorageError()
+            actual = row[0].replace(f'CREATE TABLE "{name}"', f"CREATE TABLE {name}", 1)
+            if "".join(actual.split()) != "".join(statement.split()):
+                raise StorageError()
+        finally:
+            cursor.close()
+
+
+def _seed_v2_defaults(connection: sqlite3.Connection, now: str) -> None:
+    for scope, target in _EXPECTED_CONTROLS:
+        connection.execute(
+            "INSERT INTO guard_controls (scope, target, enabled, reason, updated_at) "
+            "VALUES (?, ?, 0, '', ?)",
+            (scope, target, now),
+        ).close()
+    for rule_id in _EXPECTED_POLICIES:
+        connection.execute(
+            "INSERT INTO guard_policies (rule_id, enabled, updated_at) VALUES (?, 1, ?)",
+            (rule_id, now),
+        ).close()
+
+
+def _validate_v2_defaults(connection: sqlite3.Connection) -> None:
+    controls = _rows(connection, "SELECT scope, target FROM guard_controls")
+    if [(row["scope"], row["target"]) for row in controls] != list(_EXPECTED_CONTROLS) and {
+        (row["scope"], row["target"]) for row in controls
+    } != set(_EXPECTED_CONTROLS):
+        raise StorageError()
+    if len(controls) != len(_EXPECTED_CONTROLS):
+        raise StorageError()
+    policies = _rows(connection, "SELECT rule_id FROM guard_policies")
+    if len(policies) != len(_EXPECTED_POLICIES) or {
+        row["rule_id"] for row in policies
+    } != set(_EXPECTED_POLICIES):
+        raise StorageError()
+
+
 def _migrate(connection: sqlite3.Connection) -> None:
-    connection.execute("BEGIN IMMEDIATE").close()
+    version = _scalar(connection, "PRAGMA user_version")
+    if type(version) is not int or version > SCHEMA_VERSION or version < 0:
+        raise StorageError()
+    disabled_fks = False
+    if version == 1:
+        connection.execute("PRAGMA foreign_keys=OFF").close()
+        disabled_fks = True
     try:
-        version = _scalar(connection, "PRAGMA user_version")
-        if type(version) is not int or version > SCHEMA_VERSION or version < 0:
-            raise StorageError()
-        if version == 0:
-            for statement in _SCHEMA:
-                connection.execute(statement).close()
-            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}").close()
-        # Schema version 1 has one migration: reject drift instead of repairing it destructively.
-        for statement in _SCHEMA:
-            cursor = connection.execute(
-                "SELECT sql FROM sqlite_master WHERE name = ?", (statement.split()[2],)
+        connection.execute("BEGIN IMMEDIATE").close()
+        try:
+            version = _scalar(connection, "PRAGMA user_version")
+            if type(version) is not int or version > SCHEMA_VERSION or version < 0:
+                raise StorageError()
+            now = (
+                datetime.now(timezone.utc)
+                .isoformat(timespec="microseconds")
+                .replace("+00:00", "Z")
             )
-            try:
-                row = cursor.fetchone()
-                if row is None or "".join(row[0].split()) != "".join(statement.split()):
+            if version == 0:
+                for statement in _SCHEMA:
+                    connection.execute(statement).close()
+                _seed_v2_defaults(connection, now)
+                connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}").close()
+            elif version == 1:
+                _validate_schema_ddl(connection, _SCHEMA_V1)
+                connection.execute(_traces_ddl("traces_v2_rebuild")).close()
+                connection.execute("INSERT INTO traces_v2_rebuild SELECT * FROM traces").close()
+                connection.execute("DROP TABLE traces").close()
+                connection.execute("ALTER TABLE traces_v2_rebuild RENAME TO traces").close()
+                connection.execute(_spans_ddl("spans_v2_rebuild")).close()
+                connection.execute("INSERT INTO spans_v2_rebuild SELECT * FROM spans").close()
+                connection.execute("DROP TABLE spans").close()
+                connection.execute("ALTER TABLE spans_v2_rebuild RENAME TO spans").close()
+                connection.execute(
+                    "CREATE INDEX traces_order_idx ON traces(started_at DESC, trace_id ASC)"
+                ).close()
+                connection.execute(
+                    "CREATE INDEX spans_parent_idx ON spans(trace_id, parent_span_id)"
+                ).close()
+                connection.execute(_GUARD_CONTROLS_DDL).close()
+                connection.execute(_GUARD_POLICIES_DDL).close()
+                connection.execute(_GUARD_AUDIT_LOG_DDL).close()
+                connection.execute(
+                    "CREATE INDEX guard_audit_timestamp_idx ON guard_audit_log(timestamp, seq)"
+                ).close()
+                connection.execute(
+                    "CREATE INDEX guard_audit_decision_idx ON guard_audit_log(decision, seq)"
+                ).close()
+                _seed_v2_defaults(connection, now)
+                connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}").close()
+                if _rows(connection, "PRAGMA foreign_key_check"):
                     raise StorageError()
-            finally:
-                cursor.close()
-        connection.commit()
+                if _rows(
+                    connection,
+                    "SELECT name FROM sqlite_master WHERE name LIKE '%_v2_rebuild'",
+                ):
+                    raise StorageError()
+            _validate_schema_ddl(connection, _SCHEMA)
+            _validate_v2_defaults(connection)
+            connection.commit()
+        finally:
+            connection.rollback()
     finally:
-        connection.rollback()
+        if disabled_fks:
+            connection.execute("PRAGMA foreign_keys=ON").close()
 
 
 def _enable_wal(connection: sqlite3.Connection) -> None:
@@ -683,6 +918,33 @@ def _bundle_content(bundle: TraceBundle) -> str:
     )
 
 
+def _insert_bundle_on_connection(connection: sqlite3.Connection, clean: TraceBundle) -> bool:
+    existing = _read_bundle(connection, clean.trace.trace_id)
+    if existing is not None:
+        if _bundle_content(existing) == _bundle_content(clean):
+            return False
+        raise ConflictError()
+    _insert_record(connection, "traces", clean.trace)
+    for span in clean.spans:
+        _insert_record(connection, "spans", span)
+    return True
+
+
+def _save_review_on_connection(
+    connection: sqlite3.Connection, identity: str, saved: Review
+) -> None:
+    if _one(connection, "SELECT 1 FROM traces WHERE trace_id = ?", (identity,)) is None:
+        raise NotFoundError()
+    columns, values = _record(saved, "reviews")
+    updates = ", ".join(f"{name} = excluded.{name}" for name in columns if name != "trace_id")
+    connection.execute(
+        f"INSERT INTO reviews ({', '.join(columns)}) "
+        f"VALUES ({', '.join('?' for _ in columns)}) "
+        f"ON CONFLICT(trace_id) DO UPDATE SET {updates}",
+        values,
+    ).close()
+
+
 class Storage:
     def __init__(self, path: Path) -> None:
         self.path = _resolved(path)
@@ -721,17 +983,11 @@ class Storage:
             raise StorageError() from None
 
     def insert_bundle(self, bundle: TraceBundle) -> bool:
+        if bundle.trace.source == Source.MCP_POLICY_GATE:
+            raise StorageError()
         clean = _clean_bundle(bundle)
         with self._transaction(write=True) as connection:
-            existing = _read_bundle(connection, clean.trace.trace_id)
-            if existing is not None:
-                if _bundle_content(existing) == _bundle_content(clean):
-                    return False
-                raise ConflictError()
-            _insert_record(connection, "traces", clean.trace)
-            for span in clean.spans:
-                _insert_record(connection, "spans", span)
-        return True
+            return _insert_bundle_on_connection(connection, clean)
 
     def list_traces(
         self,
@@ -770,12 +1026,16 @@ class Storage:
                 raise StorageError()
             parameters.append(query)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        tables = " FROM traces t LEFT JOIN reviews r ON r.trace_id = t.trace_id"
+        tables = (
+            " FROM traces t LEFT JOIN reviews r ON r.trace_id = t.trace_id"
+            " LEFT JOIN guard_audit_log g ON g.trace_id = t.trace_id"
+        )
         with self._transaction() as connection:
             total = _one(connection, "SELECT count(*)" + tables + where, tuple(parameters))
             rows = _rows(
                 connection,
-                f"SELECT {_SUMMARY_SELECT}, r.label AS review_label"
+                f"SELECT {_SUMMARY_SELECT}, r.label AS review_label, "
+                "g.decision AS guard_decision, g.http_status AS guard_http_status"
                 + tables
                 + where
                 + " ORDER BY t.started_at DESC, t.trace_id ASC LIMIT ? OFFSET ?",
@@ -783,8 +1043,19 @@ class Storage:
             )
             if total is None:
                 raise StorageError()
+            items: list[TraceSummary] = []
+            for row in rows:
+                data = dict(row)
+                decision = data.pop("guard_decision")
+                http_status = data.pop("guard_http_status")
+                data["guard"] = (
+                    None
+                    if decision is None and http_status is None
+                    else {"decision": decision, "http_status": http_status}
+                )
+                items.append(TraceSummary.model_validate(data))
             return TracePage(
-                items=[TraceSummary.model_validate(dict(row)) for row in rows],
+                items=items,
                 total=total[0],
                 offset=offset,
                 limit=limit,
@@ -800,19 +1071,8 @@ class Storage:
         saved = Review(
             **clean.model_dump(), trace_id=identity, updated_at=datetime.now(timezone.utc)
         )
-        columns, values = _record(saved, "reviews")
         with self._transaction(write=True) as connection:
-            if _one(connection, "SELECT 1 FROM traces WHERE trace_id = ?", (identity,)) is None:
-                raise NotFoundError()
-            updates = ", ".join(
-                f"{name} = excluded.{name}" for name in columns if name != "trace_id"
-            )
-            connection.execute(
-                f"INSERT INTO reviews ({', '.join(columns)}) "
-                f"VALUES ({', '.join('?' for _ in columns)}) "
-                f"ON CONFLICT(trace_id) DO UPDATE SET {updates}",
-                values,
-            ).close()
+            _save_review_on_connection(connection, identity, saved)
         return saved
 
     def save_judge_run(self, run: JudgeRun) -> None:
@@ -850,6 +1110,505 @@ class Storage:
             finally:
                 cursor.close()
         return details
+
+    def load_guard_snapshot(
+        self,
+    ) -> tuple[
+        dict[tuple[str, str], tuple[bool, str, datetime]],
+        dict[str, tuple[bool, datetime]],
+    ]:
+        with self._transaction() as connection:
+            control_rows = _rows(
+                connection,
+                "SELECT scope, target, enabled, reason, updated_at FROM guard_controls",
+            )
+            policy_rows = _rows(
+                connection,
+                "SELECT rule_id, enabled, updated_at FROM guard_policies",
+            )
+            if len(control_rows) != len(_EXPECTED_CONTROLS) or {
+                (row["scope"], row["target"]) for row in control_rows
+            } != set(_EXPECTED_CONTROLS):
+                raise StorageError()
+            if len(policy_rows) != len(_EXPECTED_POLICIES) or {
+                row["rule_id"] for row in policy_rows
+            } != set(_EXPECTED_POLICIES):
+                raise StorageError()
+            controls: dict[tuple[str, str], tuple[bool, str, datetime]] = {}
+            for row in control_rows:
+                controls[(row["scope"], row["target"])] = (
+                    bool(row["enabled"]),
+                    str(row["reason"]),
+                    datetime.fromisoformat(str(row["updated_at"]).replace("Z", "+00:00")),
+                )
+            policies: dict[str, tuple[bool, datetime]] = {}
+            for row in policy_rows:
+                policies[str(row["rule_id"])] = (
+                    bool(row["enabled"]),
+                    datetime.fromisoformat(str(row["updated_at"]).replace("Z", "+00:00")),
+                )
+            return controls, policies
+
+    def save_guard_control(
+        self,
+        *,
+        scope: str,
+        target: str,
+        enabled: bool,
+        reason: str,
+        updated_at: datetime,
+    ) -> str:
+        clean_reason = scrub(reason)
+        if not isinstance(clean_reason, str) or len(clean_reason) > 500 or not clean_reason.strip():
+            raise StorageError()
+        stamp = updated_at.astimezone(timezone.utc).isoformat(timespec="microseconds").replace(
+            "+00:00", "Z"
+        )
+        with self._transaction(write=True) as connection:
+            cursor = connection.execute(
+                "UPDATE guard_controls SET enabled = ?, reason = ?, updated_at = ? "
+                "WHERE scope = ? AND target = ?",
+                (1 if enabled else 0, clean_reason, stamp, scope, target),
+            )
+            try:
+                if cursor.rowcount != 1:
+                    raise StorageError()
+            finally:
+                cursor.close()
+        return clean_reason
+
+    def save_guard_policy(
+        self,
+        *,
+        rule_id: str,
+        enabled: bool,
+        updated_at: datetime,
+    ) -> None:
+        stamp = updated_at.astimezone(timezone.utc).isoformat(timespec="microseconds").replace(
+            "+00:00", "Z"
+        )
+        with self._transaction(write=True) as connection:
+            cursor = connection.execute(
+                "UPDATE guard_policies SET enabled = ?, updated_at = ? WHERE rule_id = ?",
+                (1 if enabled else 0, stamp, rule_id),
+            )
+            try:
+                if cursor.rowcount != 1:
+                    raise StorageError()
+            finally:
+                cursor.close()
+
+    def _finalize_guard_audit_row(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        seq: int,
+        entry_hash: str,
+        trace_id: str,
+        attributes_json: str,
+    ) -> None:
+        connection.execute(
+            "UPDATE guard_audit_log SET entry_hash = ? WHERE seq = ?",
+            (entry_hash, seq),
+        ).close()
+        connection.execute(
+            "UPDATE traces SET attributes = ? WHERE trace_id = ?",
+            (attributes_json, trace_id),
+        ).close()
+
+    def _append_guard_evaluation_on_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        bundle: TraceBundle,
+        timestamp_str: str,
+        agent_id: str,
+        agent_group: str,
+        tool_name: str,
+        decision: str,
+        http_status: int,
+        rule_id: str,
+        decision_latency_ms: float,
+        payload_json: str,
+        payload_sha256: str,
+        max_audit_entries: int | None = None,
+    ) -> tuple[int, str, str]:
+        if bundle.trace.source != Source.MCP_POLICY_GATE:
+            raise StorageError()
+        clean = _clean_bundle(bundle)
+        if max_audit_entries is not None:
+            total_row = _one(connection, "SELECT count(*) FROM guard_audit_log")
+            if total_row is None or int(total_row[0]) >= max_audit_entries:
+                raise CapacityError()
+        tail = _one(
+            connection,
+            "SELECT seq, entry_hash FROM guard_audit_log ORDER BY seq DESC LIMIT 1",
+        )
+        prev_hash = "0" * 64 if tail is None else str(tail["entry_hash"])
+        if not _insert_bundle_on_connection(connection, clean):
+            raise ConflictError()
+        cursor = connection.execute(
+            "INSERT INTO guard_audit_log ("
+            "trace_id, timestamp, agent_id, agent_group, tool_name, decision, "
+            "http_status, rule_id, latency_ms, payload_json, payload_sha256, "
+            "prev_hash, entry_hash"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                clean.trace.trace_id,
+                timestamp_str,
+                agent_id,
+                agent_group,
+                tool_name,
+                decision,
+                http_status,
+                rule_id,
+                decision_latency_ms,
+                payload_json,
+                payload_sha256,
+                prev_hash,
+                "0" * 64,
+            ),
+        )
+        try:
+            seq = cursor.lastrowid
+        finally:
+            cursor.close()
+        if type(seq) is not int or seq < 1:
+            raise StorageError()
+        raw_entry = (
+            f"{seq}|{prev_hash}|{timestamp_str}|{clean.trace.trace_id}|"
+            f"{agent_group}|{tool_name}|{decision}|{http_status}|{rule_id}|{payload_sha256}"
+        )
+        entry_hash = hashlib.sha256(raw_entry.encode("utf-8")).hexdigest()
+        attrs = dict(clean.trace.attributes)
+        attrs["audit_seq"] = seq
+        attrs["prev_hash"] = prev_hash
+        attrs["entry_hash"] = entry_hash
+        attrs["payload_sha256"] = payload_sha256
+        self._finalize_guard_audit_row(
+            connection,
+            seq=seq,
+            entry_hash=entry_hash,
+            trace_id=clean.trace.trace_id,
+            attributes_json=_canonical_json(attrs),
+        )
+        return seq, prev_hash, entry_hash
+
+    def append_guard_evaluation(
+        self,
+        *,
+        bundle: TraceBundle,
+        timestamp_str: str,
+        agent_id: str,
+        agent_group: str,
+        tool_name: str,
+        decision: str,
+        http_status: int,
+        rule_id: str,
+        decision_latency_ms: float,
+        payload_json: str,
+        payload_sha256: str,
+        max_audit_entries: int | None = None,
+    ) -> tuple[int, str, str]:
+        with self._transaction(write=True) as connection:
+            return self._append_guard_evaluation_on_connection(
+                connection,
+                bundle=bundle,
+                timestamp_str=timestamp_str,
+                agent_id=agent_id,
+                agent_group=agent_group,
+                tool_name=tool_name,
+                decision=decision,
+                http_status=http_status,
+                rule_id=rule_id,
+                decision_latency_ms=decision_latency_ms,
+                payload_json=payload_json,
+                payload_sha256=payload_sha256,
+                max_audit_entries=max_audit_entries,
+            )
+
+    def bootstrap_public_demo(
+        self,
+        *,
+        demos: tuple[tuple[TraceBundle, ReviewInput | None], ...],
+        guard_entries: tuple[dict[str, object], ...],
+    ) -> bool:
+        """Atomically seed 15 demos + 3 guard evaluations only on a pristine v2 DB."""
+        with self._transaction(write=True) as connection:
+            _validate_v2_defaults(connection)
+            private_row = _one(
+                connection,
+                "SELECT 1 FROM traces WHERE source NOT IN ('seed', 'mcp_policy_gate') LIMIT 1",
+            )
+            if private_row is not None:
+                raise StorageError()
+            trace_count = _one(connection, "SELECT count(*) FROM traces")
+            audit_count = _one(connection, "SELECT count(*) FROM guard_audit_log")
+            if trace_count is None or audit_count is None:
+                raise StorageError()
+            if int(trace_count[0]) != 0 or int(audit_count[0]) != 0:
+                return False
+            active_controls = _one(
+                connection, "SELECT count(*) FROM guard_controls WHERE enabled != 0"
+            )
+            disabled_policies = _one(
+                connection, "SELECT count(*) FROM guard_policies WHERE enabled != 1"
+            )
+            if active_controls is None or disabled_policies is None:
+                raise StorageError()
+            if int(active_controls[0]) != 0 or int(disabled_policies[0]) != 0:
+                return False
+
+            for bundle, review in demos:
+                clean = _clean_bundle(bundle)
+                if not _insert_bundle_on_connection(connection, clean):
+                    raise ConflictError()
+                if review is not None:
+                    clean_review = _clean_review(review)
+                    saved = Review(
+                        **clean_review.model_dump(),
+                        trace_id=clean.trace.trace_id,
+                        updated_at=clean.trace.created_at,
+                    )
+                    _save_review_on_connection(connection, clean.trace.trace_id, saved)
+
+            for entry in guard_entries:
+                temp_group = entry.get("temp_halt_group")
+                if isinstance(temp_group, str):
+                    connection.execute(
+                        "UPDATE guard_controls SET enabled = 1, reason = ? "
+                        "WHERE scope = 'group' AND target = ?",
+                        ("Temporary bootstrap halt", temp_group),
+                    ).close()
+                try:
+                    self._append_guard_evaluation_on_connection(
+                        connection,
+                        bundle=entry["bundle"],  # type: ignore[arg-type]
+                        timestamp_str=str(entry["timestamp_str"]),
+                        agent_id=str(entry["agent_id"]),
+                        agent_group=str(entry["agent_group"]),
+                        tool_name=str(entry["tool_name"]),
+                        decision=str(entry["decision"]),
+                        http_status=int(entry["http_status"]),  # type: ignore[arg-type]
+                        rule_id=str(entry["rule_id"]),
+                        decision_latency_ms=float(entry["decision_latency_ms"]),  # type: ignore[arg-type]
+                        payload_json=str(entry["payload_json"]),
+                        payload_sha256=str(entry["payload_sha256"]),
+                    )
+                finally:
+                    if isinstance(temp_group, str):
+                        connection.execute(
+                            "UPDATE guard_controls SET enabled = 0, reason = '' "
+                            "WHERE scope = 'group' AND target = ?",
+                            (temp_group,),
+                        ).close()
+        return True
+
+    def load_guard_metrics(self) -> tuple[int, int, int, float | None]:
+        with self._transaction() as connection:
+            row = _one(
+                connection,
+                "SELECT count(*) AS total_calls, "
+                "coalesce(sum(CASE WHEN decision = 'BLOCK_POLICY' THEN 1 ELSE 0 END), 0) "
+                "AS blocked_count, "
+                "coalesce(sum(CASE WHEN decision = 'HALT_KILL_SWITCH' THEN 1 ELSE 0 END), 0) "
+                "AS halted_count "
+                "FROM guard_audit_log",
+            )
+            if row is None:
+                raise StorageError()
+            total = int(row["total_calls"])
+            blocked = int(row["blocked_count"])
+            halted = int(row["halted_count"])
+            if total == 0:
+                return 0, 0, 0, None
+            rank = max(0, (95 * total + 99) // 100 - 1)
+            p95_row = _one(
+                connection,
+                "SELECT latency_ms FROM guard_audit_log ORDER BY latency_ms ASC LIMIT 1 OFFSET ?",
+                (rank,),
+            )
+            if p95_row is None:
+                raise StorageError()
+            return total, blocked, halted, float(p95_row["latency_ms"])
+
+    def list_guard_audit(
+        self, *, limit: int = DEFAULT_PAGE_SIZE, before_seq: int | None = None
+    ) -> GuardAuditPage:
+        if (
+            type(limit) is not int
+            or not 1 <= limit <= MAX_PAGE_SIZE
+            or (before_seq is not None and (type(before_seq) is not int or before_seq < 1))
+        ):
+            raise StorageError()
+        with self._transaction() as connection:
+            if before_seq is None:
+                rows = _rows(
+                    connection,
+                    "SELECT seq, trace_id, timestamp, agent_id, agent_group, tool_name, "
+                    "decision, http_status, rule_id, latency_ms, payload_sha256, "
+                    "prev_hash, entry_hash "
+                    "FROM guard_audit_log ORDER BY seq DESC LIMIT ?",
+                    (limit + 1,),
+                )
+            else:
+                rows = _rows(
+                    connection,
+                    "SELECT seq, trace_id, timestamp, agent_id, agent_group, tool_name, "
+                    "decision, http_status, rule_id, latency_ms, payload_sha256, "
+                    "prev_hash, entry_hash "
+                    "FROM guard_audit_log WHERE seq < ? ORDER BY seq DESC LIMIT ?",
+                    (before_seq, limit + 1),
+                )
+            has_more = len(rows) > limit
+            selected = rows[:limit]
+            items = [GuardAuditEntry.model_validate(dict(row)) for row in selected]
+            next_cursor = items[-1].seq if has_more and items else None
+            return GuardAuditPage(items=items, next_before_seq=next_cursor)
+
+    def verify_guard_ledger(self) -> GuardAuditVerification:
+        expected_status = {
+            GuardDecision.ALLOW.value: 200,
+            GuardDecision.BLOCK_POLICY.value: 403,
+            GuardDecision.HALT_KILL_SWITCH.value: 409,
+        }
+        with self._transaction() as connection:
+            total_row = _one(connection, "SELECT count(*) FROM guard_audit_log")
+            if total_row is None:
+                raise StorageError()
+            total_entries = int(total_row[0])
+            expected_seq = 1
+            expected_prev = "0" * 64
+            last_verified_hash = "0" * 64
+            seen_traces: set[str] = set()
+            cursor = connection.execute(
+                "SELECT seq, trace_id, timestamp, agent_id, agent_group, tool_name, "
+                "decision, http_status, rule_id, latency_ms, payload_json, "
+                "payload_sha256, prev_hash, entry_hash "
+                "FROM guard_audit_log ORDER BY seq ASC"
+            )
+            try:
+                while batch := cursor.fetchmany(DEFAULT_PAGE_SIZE):
+                    for row in batch:
+                        seq = int(row["seq"])
+                        trace_id = str(row["trace_id"])
+                        if (
+                            seq != expected_seq
+                            or str(row["prev_hash"]) != expected_prev
+                            or expected_status.get(str(row["decision"])) != int(row["http_status"])
+                        ):
+                            return GuardAuditVerification(
+                                valid=False,
+                                total_entries=total_entries,
+                                latest_hash=last_verified_hash,
+                                broken_at_seq=seq,
+                            )
+                        try:
+                            payload = json.loads(str(row["payload_json"]))
+                        except ValueError:
+                            return GuardAuditVerification(
+                                valid=False,
+                                total_entries=total_entries,
+                                latest_hash=last_verified_hash,
+                                broken_at_seq=seq,
+                            )
+                        if (
+                            not isinstance(payload, dict)
+                            or payload.get("hash_version") != 1
+                            or not isinstance(payload.get("request"), dict)
+                            or payload["request"].get("agent_id") != row["agent_id"]
+                            or payload["request"].get("agent_group") != row["agent_group"]
+                            or payload["request"].get("tool_name") != row["tool_name"]
+                            or payload.get("latency_ms") != row["latency_ms"]
+                        ):
+                            return GuardAuditVerification(
+                                valid=False,
+                                total_entries=total_entries,
+                                latest_hash=last_verified_hash,
+                                broken_at_seq=seq,
+                            )
+                        canonical_payload = _canonical_json(payload)
+                        payload_hash = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+                        raw_payload_hash = hashlib.sha256(
+                            str(row["payload_json"]).encode("utf-8")
+                        ).hexdigest()
+                        if (
+                            payload_hash != str(row["payload_sha256"])
+                            or raw_payload_hash != str(row["payload_sha256"])
+                        ):
+                            return GuardAuditVerification(
+                                valid=False,
+                                total_entries=total_entries,
+                                latest_hash=last_verified_hash,
+                                broken_at_seq=seq,
+                            )
+                        raw_entry = (
+                            f"{seq}|{row['prev_hash']}|{row['timestamp']}|{trace_id}|"
+                            f"{row['agent_group']}|{row['tool_name']}|{row['decision']}|"
+                            f"{row['http_status']}|{row['rule_id']}|{row['payload_sha256']}"
+                        )
+                        expected_entry_hash = hashlib.sha256(
+                            raw_entry.encode("utf-8")
+                        ).hexdigest()
+                        if expected_entry_hash != str(row["entry_hash"]):
+                            return GuardAuditVerification(
+                                valid=False,
+                                total_entries=total_entries,
+                                latest_hash=last_verified_hash,
+                                broken_at_seq=seq,
+                            )
+                        bundle = _read_bundle(connection, trace_id)
+                        if bundle is None or bundle.trace.source != Source.MCP_POLICY_GATE:
+                            return GuardAuditVerification(
+                                valid=False,
+                                total_entries=total_entries,
+                                latest_hash=last_verified_hash,
+                                broken_at_seq=seq,
+                            )
+                        span_names = {span.name for span in bundle.spans}
+                        expected_spans = (
+                            {"policy_gate", "execute_tool"}
+                            if str(row["decision"]) == GuardDecision.ALLOW.value
+                            else {"policy_gate"}
+                        )
+                        attrs = bundle.trace.attributes
+                        if (
+                            span_names != expected_spans
+                            or attrs.get("audit_seq") != seq
+                            or attrs.get("prev_hash") != str(row["prev_hash"])
+                            or attrs.get("entry_hash") != str(row["entry_hash"])
+                            or attrs.get("payload_sha256") != str(row["payload_sha256"])
+                        ):
+                            return GuardAuditVerification(
+                                valid=False,
+                                total_entries=total_entries,
+                                latest_hash=last_verified_hash,
+                                broken_at_seq=seq,
+                            )
+                        seen_traces.add(trace_id)
+                        expected_seq += 1
+                        expected_prev = str(row["entry_hash"])
+                        last_verified_hash = expected_prev
+            finally:
+                cursor.close()
+            gate_traces = _rows(
+                connection,
+                "SELECT trace_id FROM traces WHERE source = ?",
+                (Source.MCP_POLICY_GATE.value,),
+            )
+            if any(str(r["trace_id"]) not in seen_traces for r in gate_traces):
+                return GuardAuditVerification(
+                    valid=False,
+                    total_entries=total_entries,
+                    latest_hash=last_verified_hash,
+                    broken_at_seq=None,
+                )
+            return GuardAuditVerification(
+                valid=True,
+                total_entries=total_entries,
+                latest_hash=last_verified_hash,
+                broken_at_seq=None,
+            )
 
 
 def get_storage(path: Path) -> Storage:

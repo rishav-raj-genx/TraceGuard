@@ -56,6 +56,7 @@ export default function TraceList({
                 <option value="">All sources</option><option value="sdk">SDK</option>
                 <option value="otlp">OTLP</option><option value="gemini_cli">Gemini CLI</option>
                 <option value="codex_cli">Codex CLI</option><option value="seed">Seed demos</option>
+                <option value="mcp_policy_gate">MCP policy gate</option>
               </select>
             </div>
           </div>
@@ -86,6 +87,23 @@ export default function TraceList({
                 onClick={() => onSelect(trace.trace_id)}
                 className={`w-full min-w-0 rounded-lg border p-3 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#315c48] ${selectedTraceId === trace.trace_id ? "border-[#315c48] bg-[#eaf0e5]" : "border-[#d7dfd5] hover:bg-[#f4f5f1]"}`}>
                 <span className="block text-sm font-medium [overflow-wrap:anywhere]">{trace.name || "Untitled trace"}</span>
+                {trace.guard !== null && (
+                  <span
+                    className={`guard-status-badge mt-1 ${
+                      trace.guard.decision === "ALLOW"
+                        ? "guard-status-allow"
+                        : trace.guard.decision === "BLOCK_POLICY"
+                          ? "guard-status-block"
+                          : "guard-status-halt"
+                    }`}
+                  >
+                    {trace.guard.decision === "ALLOW"
+                      ? `ALLOW ${trace.guard.http_status}`
+                      : trace.guard.decision === "BLOCK_POLICY"
+                        ? `BLOCKED ${trace.guard.http_status}`
+                        : `HALTED ${trace.guard.http_status}`}
+                  </span>
+                )}
                 <span className="mt-1 block text-xs text-[#586a61] [overflow-wrap:anywhere]">
                   {trace.source === "seed" ? "seed · demo" : trace.source} · {trace.status} · {trace.review_label ?? "Unreviewed"}
                 </span>

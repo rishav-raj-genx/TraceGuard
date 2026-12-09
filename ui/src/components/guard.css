@@ -1,0 +1,67 @@
+.guard-control-card {
+  border: 1px solid #dce2da;
+  border-radius: 0.65rem;
+  background: #ffffff;
+  padding: 0.7rem 0.85rem;
+}
+
+.guard-control-halted {
+  border-color: #d68585;
+  background: #fff5f5;
+}
+
+.guard-switch-btn {
+  border: 1px solid #cbd9cb;
+  border-radius: 999px;
+  padding: 0.25rem 0.65rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.guard-switch-active {
+  border-color: #315c48;
+  background: #eaf0e5;
+  color: #214c38;
+}
+
+.guard-switch-halted {
+  border-color: #b42318;
+  background: #fee4e2;
+  color: #912018;
+}
+
+.guard-switch-disabled {
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.guard-chip {
+  border: 1px solid #cbd9cb;
+  border-radius: 999px;
+  background: #ffffff;
+  padding: 0.3rem 0.65rem;
+  font-size: 0.75rem;
+  color: #253a35;
+}
+
+.guard-chip-active {
+  border-color: #315c48;
+  background: #eaf0e5;
+  color: #214c38;
+  font-weight: 600;
+}
+
+.guard-decision-card {
+  border: 1px solid #dce2da;
+  border-radius: 0.65rem;
+  background: #fafbf7;
+  padding: 0.85rem;
+}
+
+.guard-audit-row {
+  border: 1px solid #dce2da;
+  border-radius: 0.65rem;
+  background: #ffffff;
+  padding: 0.7rem 0.85rem;
+}

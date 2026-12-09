@@ -75,3 +75,36 @@ jobs:
         run: uv run --no-sync python -m playwright install chromium
       - run: uv run --no-sync ruff check src tests
       - run: uv run --no-sync pytest -v tests/
+
+  container-smoke:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: '1'
+      TRACEGUARD_PUBLIC_DEMO: 'false'
+      TRACEGUARD_ALLOW_LIVE_JUDGE: 'false'
+      TRACEGUARD_ALLOW_REMOTE_JUDGE: 'false'
+      TRACEGUARD_OLLAMA_MODEL: ''
+      TRACEGUARD_TARGET: ''
+      GEMINI_API_KEY: ''
+      GROQ_API_KEY: ''
+      GOOGLE_API_KEY: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.12.4'
+          enable-cache: true
+      - name: Create Python environment
+        run: uv venv --python 3.12
+      - name: Install exact locked versions
+        run: uv sync --frozen --extra dev
+      - name: Build local runtime image
+        run: docker build --tag traceguard:r2-local .
+      - name: Run container deployment and smoke tests
+        run: uv run --no-sync pytest -v tests/test_deployment.py

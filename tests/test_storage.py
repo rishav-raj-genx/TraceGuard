@@ -160,12 +160,21 @@ def test_factory_is_lazy_and_resolved_aliases_share_one_pool(
 def test_schema_contains_all_canonical_columns_keys_and_required_indexes(tmp_path: Path) -> None:
     store = get_storage(tmp_path / "schema.db")
     with store._connection() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
         tables = {
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        assert tables == {"traces", "spans", "reviews", "judge_runs"}
+        assert tables == {
+            "traces",
+            "spans",
+            "reviews",
+            "judge_runs",
+            "guard_controls",
+            "guard_policies",
+            "guard_audit_log",
+            "sqlite_sequence",
+        }
         for table, model in [
             ("traces", Trace),
             ("spans", Span),
@@ -192,6 +201,8 @@ def test_schema_contains_all_canonical_columns_keys_and_required_indexes(tmp_pat
             "spans_parent_idx",
             "reviews_label_idx",
             "judge_runs_cohort_idx",
+            "guard_audit_timestamp_idx",
+            "guard_audit_decision_idx",
         }
         assert "started_at DESC, trace_id ASC" in indexes["traces_order_idx"]
         assert "trace_id, parent_span_id" in indexes["spans_parent_idx"]
@@ -213,7 +224,7 @@ def test_all_four_pooled_connections_have_real_file_backed_pragmas(tmp_path: Pat
                 ("synchronous", 1),
                 ("foreign_keys", 1),
                 ("busy_timeout", 5000),
-                ("user_version", 1),
+                ("user_version", 2),
             ]:
                 assert connection.execute(f"PRAGMA {name}").fetchone()[0] == expected
             assert connection.execute("PRAGMA database_list").fetchone()[2] == str(path.resolve())
@@ -403,7 +414,7 @@ def test_newer_schema_is_rejected_without_changing_bytes_or_journal_mode(tmp_pat
     with _raw(path) as connection:
         connection.execute("CREATE TABLE future_data(value TEXT)")
         connection.execute("INSERT INTO future_data VALUES ('preserve')")
-        connection.execute("PRAGMA user_version=2")
+        connection.execute("PRAGMA user_version=3")
         connection.commit()
     before = path.read_bytes()
     with pytest.raises(StorageError) as error:
@@ -416,7 +427,7 @@ def test_newer_schema_is_rejected_without_changing_bytes_or_journal_mode(tmp_pat
         assert connection.execute("SELECT value FROM future_data").fetchone()[0] == "preserve"
 
 
-def test_existing_version_one_schema_drift_is_rejected_without_recreation(tmp_path: Path) -> None:
+def test_existing_version_two_schema_drift_is_rejected_without_recreation(tmp_path: Path) -> None:
     path = tmp_path / "drift.db"
     store = get_storage(path)
     store.initialize()
@@ -427,7 +438,7 @@ def test_existing_version_one_schema_drift_is_rejected_without_recreation(tmp_pa
     with pytest.raises(StorageError):
         store.initialize()
     with _raw(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
         assert (
             connection.execute(
                 "SELECT name FROM sqlite_master WHERE name='spans_parent_idx'"
@@ -465,7 +476,7 @@ def test_wal_transition_retries_busy_without_repeating_the_migration(
     assert migrations == attempts[:1]
     with store._connection() as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
 @pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_READONLY])
@@ -517,7 +528,7 @@ def test_independent_openers_can_transition_to_wal_after_parallel_migrations(
         connection = module._connect(path, migrate=True)
         try:
             assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
             return id(connection)
         finally:
             connection.close()
@@ -864,7 +875,7 @@ def test_simultaneous_process_migrations_are_serialized(tmp_path: Path) -> None:
         start.set()
         for channel in channels:
             assert channel.poll(15)
-            assert channel.recv() == ("ok", 1)
+            assert channel.recv() == ("ok", 2)
         for process in processes:
             process.join(5)
             assert process.exitcode == 0
@@ -986,7 +997,7 @@ def test_public_bundle_round_trip_derives_usage_and_preserves_input(tmp_path: Pa
     store.initialize()
     assert store.get_trace(original.trace.trace_id) == detail
     with store._connection() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -1626,7 +1637,7 @@ def test_schema_version_is_rechecked_under_the_migration_lock(
     def upgraded(connection: sqlite3.Connection) -> None:
         connection.execute("CREATE TABLE future_data(value TEXT)").close()
         connection.execute("INSERT INTO future_data VALUES ('preserve')").close()
-        connection.execute("PRAGMA user_version=2").close()
+        connection.execute("PRAGMA user_version=3").close()
         connection.commit()
         before.append(path.read_bytes())
         original_migrate(connection)
@@ -1636,7 +1647,7 @@ def test_schema_version_is_rechecked_under_the_migration_lock(
         get_storage(path).initialize()
     assert path.read_bytes() == before[0]
     with _raw(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
         assert connection.execute("SELECT value FROM future_data").fetchone()[0] == "preserve"
 
 
@@ -1715,3 +1726,553 @@ def test_setup_failure_keeps_ownership_when_cleanup_close_also_fails(
             connection.execute("SELECT 1")
     assert store._pool.idle == [] and store._pool.leased == {} and store._pool.opening == 0
     store.path.unlink()
+
+
+def _create_genuine_v1_db(path: Path) -> None:
+    """Create a genuine schema-1 database without importing v2 DDL."""
+    v1_id = (
+        "((length({c}) = 32 AND {c} NOT GLOB '*[^0-9a-f]*') OR "
+        "(substr({c}, 1, instr({c}, ':') - 1) IN ('otlp', 'gemini_cli', 'codex_cli', 'seed') "
+        "AND length(substr({c}, instr({c}, ':') + 1)) = 64 "
+        "AND substr({c}, instr({c}, ':') + 1) NOT GLOB '*[^0-9a-f]*'))"
+    )
+    ts_fmt = "GLOB '????-??-??T??:??:??*Z' AND julianday({c}) IS NOT NULL"
+    ts_req = "typeof({c}) = 'text' AND {c} " + ts_fmt
+    ts_opt = "{c} IS NULL OR (" + ts_req + ")"
+    num_max = "1.7976931348623157e308"
+    with _raw(path) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            f"""CREATE TABLE traces (
+                trace_id TEXT NOT NULL PRIMARY KEY CHECK({v1_id.format(c="trace_id")}),
+                source TEXT NOT NULL CHECK(
+                    source IN ('sdk','otlp','gemini_cli','codex_cli','seed')
+                ),
+                name TEXT NOT NULL CHECK(typeof(name) = 'text' AND length(name) <= 20000),
+                started_at TEXT NOT NULL CHECK({ts_req.format(c="started_at")}),
+                ended_at TEXT NULL CHECK({ts_opt.format(c="ended_at")}),
+                status TEXT NOT NULL CHECK(status IN ('ok','error','incomplete')),
+                user_input TEXT NOT NULL CHECK(json_valid(user_input)),
+                output TEXT NOT NULL CHECK(json_valid(output)),
+                input_tokens INTEGER NOT NULL CHECK(
+                    typeof(input_tokens) = 'integer' AND input_tokens >= 0
+                ),
+                output_tokens INTEGER NOT NULL CHECK(
+                    typeof(output_tokens) = 'integer' AND output_tokens >= 0
+                ),
+                total_tokens INTEGER NOT NULL CHECK(
+                    typeof(total_tokens) = 'integer' AND total_tokens >= 0
+                ),
+                latency_ms REAL NOT NULL CHECK(
+                    typeof(latency_ms) IN ('integer', 'real')
+                    AND latency_ms >= 0 AND latency_ms <= {num_max}
+                ),
+                attributes TEXT NOT NULL CHECK(
+                    json_valid(attributes) AND json_type(attributes) = 'object'
+                ),
+                created_at TEXT NOT NULL CHECK({ts_req.format(c="created_at")}),
+                CHECK(total_tokens = input_tokens + output_tokens),
+                CHECK(ended_at IS NULL OR julianday(ended_at) >= julianday(started_at)),
+                CHECK((source = 'sdk' AND length(trace_id) = 32) OR
+                      (source <> 'sdk' AND substr(trace_id, 1, length(source) + 1) = source || ':'))
+            )"""
+        )
+        conn.execute(
+            f"""CREATE TABLE spans (
+                trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+                span_id TEXT NOT NULL CHECK({v1_id.format(c="span_id")}),
+                parent_span_id TEXT NULL CHECK(
+                    parent_span_id IS NULL OR {v1_id.format(c="parent_span_id")}
+                ),
+                name TEXT NOT NULL CHECK(typeof(name) = 'text' AND length(name) <= 20000),
+                kind TEXT NOT NULL CHECK(kind IN ('agent','llm','tool','retrieval','other')),
+                started_at TEXT NOT NULL CHECK({ts_req.format(c="started_at")}),
+                ended_at TEXT NULL CHECK({ts_opt.format(c="ended_at")}),
+                status TEXT NOT NULL CHECK(status IN ('ok','error','incomplete')),
+                input_payload TEXT NOT NULL CHECK(json_valid(input_payload)),
+                output_payload TEXT NOT NULL CHECK(json_valid(output_payload)),
+                attributes TEXT NOT NULL CHECK(
+                    json_valid(attributes) AND json_type(attributes) = 'object'
+                ),
+                input_tokens INTEGER NOT NULL CHECK(
+                    typeof(input_tokens) = 'integer' AND input_tokens >= 0
+                ),
+                output_tokens INTEGER NOT NULL CHECK(
+                    typeof(output_tokens) = 'integer' AND output_tokens >= 0
+                ),
+                latency_ms REAL NOT NULL CHECK(
+                    typeof(latency_ms) IN ('integer', 'real')
+                    AND latency_ms >= 0 AND latency_ms <= {num_max}
+                ),
+                PRIMARY KEY(trace_id, span_id),
+                FOREIGN KEY(trace_id, parent_span_id)
+                    REFERENCES spans(trace_id, span_id) DEFERRABLE INITIALLY DEFERRED,
+                CHECK(parent_span_id IS NULL OR parent_span_id <> span_id),
+                CHECK(ended_at IS NULL OR julianday(ended_at) >= julianday(started_at))
+            )"""
+        )
+        conn.execute(
+            f"""CREATE TABLE reviews (
+                trace_id TEXT NOT NULL PRIMARY KEY REFERENCES traces(trace_id) ON DELETE CASCADE,
+                label TEXT NOT NULL CHECK(label IN ('GOOD','BAD')),
+                notes TEXT NOT NULL CHECK(typeof(notes) = 'text' AND length(notes) <= 20000),
+                corrected_output TEXT NULL CHECK(
+                    corrected_output IS NULL
+                    OR (typeof(corrected_output) = 'text' AND length(corrected_output) <= 20000)
+                ),
+                must_contain TEXT NOT NULL CHECK(
+                    json_valid(must_contain) AND json_type(must_contain) = 'array'
+                    AND json_array_length(must_contain) <= 50
+                ),
+                must_not_contain TEXT NOT NULL CHECK(
+                    json_valid(must_not_contain) AND json_type(must_not_contain) = 'array'
+                    AND json_array_length(must_not_contain) <= 50
+                ),
+                max_latency_ms REAL NULL CHECK(
+                    max_latency_ms IS NULL OR (
+                        typeof(max_latency_ms) IN ('integer', 'real')
+                        AND max_latency_ms > 0 AND max_latency_ms <= {num_max}
+                    )
+                ),
+                updated_at TEXT NOT NULL CHECK({ts_req.format(c="updated_at")})
+            )"""
+        )
+        conn.execute(
+            f"""CREATE TABLE judge_runs (
+                id TEXT NOT NULL PRIMARY KEY CHECK(length(id) = 36 AND
+                    substr(id,9,1) = '-' AND substr(id,14,1) = '-' AND
+                    substr(id,19,1) = '-' AND substr(id,24,1) = '-' AND
+                    length(replace(id,'-','')) = 32 AND replace(id,'-','') NOT GLOB '*[^0-9a-f]*'),
+                trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+                provider TEXT NOT NULL CHECK(provider IN ('gemini','groq','ollama','none')),
+                model TEXT NOT NULL CHECK(typeof(model) = 'text' AND length(model) <= 20000),
+                resolved_model TEXT NULL CHECK(
+                    resolved_model IS NULL
+                    OR (typeof(resolved_model) = 'text' AND length(resolved_model) <= 20000)
+                ),
+                rubric_hash TEXT NOT NULL CHECK(
+                    length(rubric_hash) = 64 AND rubric_hash NOT GLOB '*[^0-9a-f]*'
+                ),
+                rubric_text TEXT NOT NULL CHECK(
+                    typeof(rubric_text) = 'text' AND length(rubric_text) <= 8000
+                ),
+                trace_hash TEXT NOT NULL CHECK(
+                    length(trace_hash) = 64 AND trace_hash NOT GLOB '*[^0-9a-f]*'
+                ),
+                status TEXT NOT NULL CHECK(status IN ('ok','error','unavailable')),
+                verdict TEXT NULL CHECK(verdict IS NULL OR verdict IN ('PASS','FAIL')),
+                reason TEXT NULL CHECK(
+                    reason IS NULL OR (typeof(reason) = 'text' AND length(reason) <= 20000)
+                ),
+                error_code TEXT NULL CHECK(error_code IS NULL OR
+                    (length(error_code) BETWEEN 1 AND 100 AND error_code GLOB '[A-Za-z]*'
+                     AND error_code NOT GLOB '*[^A-Za-z0-9_]*')),
+                latency_ms REAL NOT NULL CHECK(
+                    typeof(latency_ms) IN ('integer', 'real')
+                    AND latency_ms >= 0 AND latency_ms <= {num_max}
+                ),
+                created_at TEXT NOT NULL CHECK({ts_req.format(c="created_at")}),
+                CHECK(length(trim(model)) > 0 AND length(trim(rubric_text)) > 0),
+                CHECK(resolved_model IS NULL OR length(trim(resolved_model)) > 0),
+                CHECK((status = 'ok' AND verdict IS NOT NULL AND reason IS NOT NULL
+                       AND error_code IS NULL) OR
+                      (status <> 'ok' AND verdict IS NULL AND error_code IS NOT NULL)),
+                CHECK((provider = 'none' AND model = 'none' AND resolved_model IS NULL
+                       AND status = 'unavailable') OR (provider <> 'none' AND model <> 'none'))
+            )"""
+        )
+        conn.execute("CREATE INDEX traces_order_idx ON traces(started_at DESC, trace_id ASC)")
+        conn.execute("CREATE INDEX spans_parent_idx ON spans(trace_id, parent_span_id)")
+        conn.execute("CREATE INDEX reviews_label_idx ON reviews(label, trace_id)")
+        conn.execute(
+            "CREATE INDEX judge_runs_cohort_idx ON judge_runs"
+            "(trace_id, rubric_hash, provider, model, resolved_model, created_at DESC, id ASC)"
+        )
+        tid = "1" * 32
+        sid1 = "2" * 32
+        sid2 = "3" * 32
+        conn.execute(
+            "INSERT INTO traces VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                tid, "sdk", "legacy", "2026-12-06T00:00:00.000000Z",
+                "2026-12-06T00:00:01.000000Z", "ok", '"hi"', '"bye"',
+                2, 3, 5, 12.5, '{"k":1}', "2026-12-06T00:00:02.000000Z",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO spans VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                tid, sid1, None, "root", "agent",
+                "2026-12-06T00:00:00.000000Z", "2026-12-06T00:00:01.000000Z",
+                "ok", '"hi"', '"bye"', "{}", 2, 0, 12.5,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO spans VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                tid, sid2, sid1, "child", "llm",
+                "2026-12-06T00:00:00.100000Z", "2026-12-06T00:00:00.900000Z",
+                "ok", '"q"', '"a"', "{}", 0, 3, 8.0,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO reviews VALUES (?,?,?,?,?,?,?,?)",
+            (
+                tid, "BAD", "needs fix", "fixed", '["fixed"]', '["bad"]',
+                50.0, "2026-12-06T00:00:03.000000Z",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO judge_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "00000000-0000-4000-8000-000000000001", tid, "ollama", "m1", "m1",
+                "a" * 64, "Check", "b" * 64, "ok", "FAIL", "bad", None, 4.0,
+                "2026-12-06T00:00:04.000000Z",
+            ),
+        )
+        conn.execute("PRAGMA user_version=1")
+        conn.commit()
+
+
+def test_populated_v1_to_v2_migration_preserves_data_and_reopen_keeps_toggles(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "v1-populated.db"
+    _create_genuine_v1_db(path)
+    with _raw(path) as conn:
+        before_traces = [tuple(r) for r in conn.execute("SELECT * FROM traces ORDER BY trace_id")]
+        before_spans = [tuple(r) for r in conn.execute("SELECT * FROM spans ORDER BY span_id")]
+        before_reviews = [tuple(r) for r in conn.execute("SELECT * FROM reviews ORDER BY trace_id")]
+        before_runs = [tuple(r) for r in conn.execute("SELECT * FROM judge_runs ORDER BY id")]
+    store = get_storage(path)
+    store.initialize()
+    with _raw(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert [
+            tuple(r) for r in conn.execute("SELECT * FROM traces ORDER BY trace_id")
+        ] == before_traces
+        assert [
+            tuple(r) for r in conn.execute("SELECT * FROM spans ORDER BY span_id")
+        ] == before_spans
+        assert [
+            tuple(r) for r in conn.execute("SELECT * FROM reviews ORDER BY trace_id")
+        ] == before_reviews
+        assert [
+            tuple(r) for r in conn.execute("SELECT * FROM judge_runs ORDER BY id")
+        ] == before_runs
+        controls = conn.execute("SELECT scope, target, enabled FROM guard_controls").fetchall()
+        assert {(r[0], r[1]): r[2] for r in controls} == {
+            ("global", "*"): 0,
+            ("group", "finance-agents"): 0,
+            ("group", "ot-scada-agents"): 0,
+            ("group", "support-agents"): 0,
+        }
+        policies = conn.execute("SELECT rule_id, enabled FROM guard_policies").fetchall()
+        assert {r[0]: r[1] for r in policies} == {
+            "block_pii_bulk_export": 1,
+            "enforce_plc_safety_bounds": 1,
+            "block_sql_and_prompt_injection": 1,
+            "block_unauthorized_destructive_ops": 1,
+        }
+        conn.execute("UPDATE guard_controls SET enabled=1, reason='halt' WHERE scope='global'")
+        conn.commit()
+    store.close()
+    store.initialize()
+    with store._connection() as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        row = conn.execute(
+            "SELECT enabled, reason FROM guard_controls WHERE scope='global'"
+        ).fetchone()
+        assert row is not None and tuple(row) == (1, "halt")
+
+
+def test_v1_to_v2_midway_failure_rolls_back_and_restores_foreign_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "v1-rollback.db"
+    _create_genuine_v1_db(path)
+    original_seed = module._seed_v2_defaults
+
+    def fail_seed(connection: sqlite3.Connection, now: str) -> None:
+        original_seed(connection, now)
+        raise sqlite3.OperationalError("injected migration failure")
+
+    monkeypatch.setattr(module, "_seed_v2_defaults", fail_seed)
+    store = get_storage(path)
+    with pytest.raises(StorageError):
+        store.initialize()
+    with _raw(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM traces").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM spans").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM reviews").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM judge_runs").fetchone()[0] == 1
+        leaked = conn.execute(
+            "SELECT name FROM sqlite_master WHERE name LIKE '%_v2_rebuild'"
+        ).fetchall()
+        assert leaked == []
+
+
+def test_r2_01_missing_v2_control_or_policy_fails_closed_even_when_empty(tmp_path: Path) -> None:
+    path = tmp_path / "r2-01.db"
+    store = get_storage(path)
+    store.initialize()
+    store.close()
+    with _raw(path) as conn:
+        conn.execute("DELETE FROM guard_controls WHERE scope='global'")
+        conn.commit()
+    with pytest.raises(StorageError):
+        store.initialize()
+    with _raw(path) as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM guard_controls WHERE scope='global'"
+        ).fetchone()
+        assert row is not None and row[0] == 0
+
+
+def test_reserved_mcp_policy_gate_rejected_by_insert_bundle_and_projected_in_summary(
+    tmp_path: Path,
+) -> None:
+    store = get_storage(tmp_path / "gate.db")
+    gate_tid = f"mcp_policy_gate:{'a' * 64}"
+    gate_sid = f"mcp_policy_gate:{'b' * 64}"
+    gate_bundle = TraceBundle(
+        trace=Trace(
+            trace_id=gate_tid,
+            source=Source.MCP_POLICY_GATE,
+            name="policy_gate",
+            started_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
+            ended_at=datetime(2026, 12, 6, 0, 0, 1, tzinfo=timezone.utc),
+            status="ok",
+            user_input={"tool": "query_customer_db"},
+            output={"decision": "ALLOW"},
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            latency_ms=1.0,
+            attributes={"simulated": True},
+            created_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
+        ),
+        spans=[
+            Span(
+                trace_id=gate_tid,
+                span_id=gate_sid,
+                parent_span_id=None,
+                name="policy_gate",
+                kind="agent",
+                started_at=datetime(2026, 12, 6, tzinfo=timezone.utc),
+                ended_at=datetime(2026, 12, 6, 0, 0, 1, tzinfo=timezone.utc),
+                status="ok",
+                input_payload={},
+                output_payload={},
+                attributes={"simulated": True},
+                input_tokens=0,
+                output_tokens=0,
+                latency_ms=1.0,
+            )
+        ],
+    )
+    with pytest.raises(StorageError):
+        store.insert_bundle(gate_bundle)
+    with store._transaction(write=True) as conn:
+        assert module._insert_bundle_on_connection(conn, gate_bundle) is True
+        conn.execute(
+            "INSERT INTO guard_audit_log (trace_id, timestamp, agent_id, agent_group, tool_name, "
+            "decision, http_status, rule_id, latency_ms, payload_json, payload_sha256, "
+            "prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                gate_tid, "2026-12-06T00:00:00.000000Z", "agent-1", "support-agents",
+                "query_customer_db", "ALLOW", 200, "allow", 0.5, "{}", "0" * 64, "0" * 64, "1" * 64,
+            ),
+        ).close()
+    page = store.list_traces()
+    assert len(page.items) == 1
+    assert page.items[0].guard is not None
+    assert page.items[0].guard.decision == "ALLOW"
+    assert page.items[0].guard.http_status == 200
+
+
+def _spawn_append_worker(db_path: str, index: int, start_event: object, q: object) -> None:
+    from datetime import datetime, timezone
+
+    from traceguard.models import Span, SpanKind, Trace, TraceBundle, TraceStatus
+    from traceguard.storage import close_all_storage, get_storage
+
+    store = get_storage(Path(db_path))
+    store.initialize()
+    try:
+        tid = f"mcp_policy_gate:{index:064x}"
+        sid = f"mcp_policy_gate:{(index + 1000):064x}"
+        ts = datetime(2026, 12, 6, 0, 0, index % 60, tzinfo=timezone.utc)
+        ts_str = ts.isoformat(timespec="microseconds").replace("+00:00", "Z")
+        bundle = TraceBundle(
+            trace=Trace(
+                trace_id=tid,
+                source=Source.MCP_POLICY_GATE,
+                name="guard:query_customer_db",
+                started_at=ts,
+                ended_at=ts,
+                status=TraceStatus.ERROR,
+                user_input={"agent_id": f"proc-{index}"},
+                output={"decision": "BLOCK_POLICY"},
+                input_tokens=0,
+                output_tokens=0,
+                total_tokens=0,
+                latency_ms=0.5,
+                attributes={"simulated": True},
+                created_at=ts,
+            ),
+            spans=[
+                Span(
+                    trace_id=tid,
+                    span_id=sid,
+                    parent_span_id=None,
+                    name="policy_gate",
+                    kind=SpanKind.AGENT,
+                    started_at=ts,
+                    ended_at=ts,
+                    status=TraceStatus.ERROR,
+                    input_payload={},
+                    output_payload={},
+                    attributes={"simulated": True},
+                    input_tokens=0,
+                    output_tokens=0,
+                    latency_ms=0.5,
+                )
+            ],
+        )
+        payload = json.dumps(
+            {
+                "hash_version": 1,
+                "request": {
+                    "agent_id": f"proc-{index}",
+                    "agent_group": "support-agents",
+                    "tool_name": "query_customer_db",
+                },
+                "reason": "Blocked",
+                "latency_ms": 0.5,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        import hashlib
+
+        payload_sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        start_event.wait(timeout=10)  # type: ignore[attr-defined]
+        seq, _prev, _entry = store.append_guard_evaluation(
+            bundle=bundle,
+            timestamp_str=ts_str,
+            agent_id=f"proc-{index}",
+            agent_group="support-agents",
+            tool_name="query_customer_db",
+            decision="BLOCK_POLICY",
+            http_status=403,
+            rule_id="block_sql_and_prompt_injection",
+            decision_latency_ms=0.5,
+            payload_json=payload,
+            payload_sha256=payload_sha,
+        )
+        q.put(("ok", seq))  # type: ignore[attr-defined]
+    finally:
+        close_all_storage()
+
+
+def test_atomic_guard_append_rolls_back_on_midway_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = get_storage(tmp_path / "atomic-fail.db")
+    store.initialize()
+    tid = f"mcp_policy_gate:{'d' * 64}"
+    sid = f"mcp_policy_gate:{'e' * 64}"
+    ts = datetime(2026, 12, 6, tzinfo=timezone.utc)
+    bundle = TraceBundle(
+        trace=Trace(
+            trace_id=tid,
+            source=Source.MCP_POLICY_GATE,
+            name="guard:query_customer_db",
+            started_at=ts,
+            ended_at=ts,
+            status="error",
+            user_input={},
+            output={},
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            latency_ms=0.1,
+            attributes={"simulated": True},
+            created_at=ts,
+        ),
+        spans=[
+            Span(
+                trace_id=tid,
+                span_id=sid,
+                parent_span_id=None,
+                name="policy_gate",
+                kind="agent",
+                started_at=ts,
+                ended_at=ts,
+                status="error",
+                input_payload={},
+                output_payload={},
+                attributes={"simulated": True},
+                input_tokens=0,
+                output_tokens=0,
+                latency_ms=0.1,
+            )
+        ],
+    )
+
+    def fail_finalize(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("injected midway failure")
+
+    monkeypatch.setattr(store, "_finalize_guard_audit_row", fail_finalize)
+    with pytest.raises(StorageError):
+        store.append_guard_evaluation(
+            bundle=bundle,
+            timestamp_str="2026-12-06T00:00:00.000000Z",
+            agent_id="agent-1",
+            agent_group="support-agents",
+            tool_name="query_customer_db",
+            decision="BLOCK_POLICY",
+            http_status=403,
+            rule_id="block_sql_and_prompt_injection",
+            decision_latency_ms=0.1,
+            payload_json='{"hash_version":1,"latency_ms":0.1,"reason":"x","request":{"agent_group":"support-agents","agent_id":"agent-1","tool_name":"query_customer_db"}}',
+            payload_sha256="0" * 64,
+        )
+    assert store.list_traces().total == 0
+    assert store.verify_guard_ledger().total_entries == 0
+    assert store.verify_guard_ledger().valid is True
+
+
+def test_separate_process_no_fork_appenders_never_fork_chain(tmp_path: Path) -> None:
+    path = tmp_path / "spawn-chain.db"
+    store = get_storage(path)
+    store.initialize()
+    store.close()
+    ctx = multiprocessing.get_context("spawn")
+    start_event = ctx.Event()
+    q: object = ctx.Queue()
+    procs = [
+        ctx.Process(target=_spawn_append_worker, args=(str(path), i + 1, start_event, q))
+        for i in range(4)
+    ]
+    for proc in procs:
+        proc.start()
+    start_event.set()
+    seqs: list[int] = []
+    for proc in procs:
+        proc.join(15)
+        assert proc.exitcode == 0
+        status, seq = q.get(timeout=5)  # type: ignore[attr-defined]
+        assert status == "ok"
+        seqs.append(seq)
+    assert sorted(seqs) == [1, 2, 3, 4]
+    reopened = get_storage(path)
+    reopened.initialize()
+    verification = reopened.verify_guard_ledger()
+    assert verification.valid is True
+    assert verification.total_entries == 4
